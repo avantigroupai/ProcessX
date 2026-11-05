@@ -648,9 +648,10 @@ struct BigGroupRow: View {
         "\(info.title) — \(info.category)\n\(info.detail)"
         + (group.count > 1 ? "\n\(group.count) processes" : "")
         + (capRecord.map {
-            $0.paused
-                ? String(format: "\nCapped at %d%% of a core — paused while the app is in front", Int($0.percent))
-                : String(format: "\nCapped at %d%% of a core — currently %.1f%%", Int($0.percent), $0.achieved)
+            let via = $0.origin == "asys" ? " via ASYS" : ""
+            return $0.paused
+                ? String(format: "\nCapped at %d%% of a core%@ — paused while the app is in front", Int($0.percent), via)
+                : String(format: "\nCapped at %d%% of a core%@ — currently %.1f%%", Int($0.percent), via, $0.achieved)
         } ?? "")
     }
 
@@ -671,7 +672,8 @@ struct BigGroupRow: View {
                         Pill(text: ourThrottled == group.count ? "slowed" : "\(ourThrottled) slowed", tone: .accent, accent: accent)
                     }
                     if let c = capRecord {
-                        Pill(text: "capped \(Int(c.percent))%", tone: .warn, accent: accent)
+                        let originTag = c.origin == "asys" ? " [asys]" : ""
+                        Pill(text: "capped \(Int(c.percent))%\(originTag)", tone: .warn, accent: accent)
                     }
                     Button { showInfo = true } label: {
                         glyph("info.circle", UI.caption).foregroundStyle(.secondary)
@@ -769,7 +771,8 @@ struct BigGroupRow: View {
     @ViewBuilder private var priorityCell: some View {
         if let c = capRecord {
             VStack(alignment: .leading, spacing: 1) {
-                Pill(text: "cap \(Int(c.percent))%", tone: c.paused ? .neutral : .warn, accent: accent)
+                let originTag = c.origin == "asys" ? " [asys]" : ""
+                Pill(text: "cap \(Int(c.percent))%\(originTag)", tone: c.paused ? .neutral : .warn, accent: accent)
                 Text(c.paused ? "paused" : String(format: "at %.1f%%", c.achieved))
                     .font(.system(size: UI.chip)).monospacedDigit().foregroundStyle(.tertiary)
             }
@@ -791,13 +794,25 @@ struct BigGroupRow: View {
             .help("Protected — slowing this would hurt system stability")
         } else {
             HStack(spacing: 6) {
-                // capMenu goes first, not between the two buttons: it keeps
+                // capMenu / Uncap goes first, not between the two buttons: it keeps
                 // the destructive QuitMenu (a power-symbol icon, easy to
                 // mistake for a similarly-sized neighbor at a glance) as far
                 // as possible from any other icon — separated by the whole
                 // width of Slow down/Restore rather than sitting right next
                 // to it.
-                capMenu
+                if capRecord != nil {
+                    Button("Uncap") { monitor.clearCap(group) }
+                        .buttonStyle(.glassProminent)
+                        .font(.system(size: UI.caption))
+                        .help("Stop suspending \(group.name) — runs at full speed again. Right-click to adjust cap percentage.")
+                        .contextMenu {
+                            ForEach(Monitor.capChoices, id: \.self) { pct in
+                                Button("Change to \(Int(pct))% of a core") { requestCap(pct) }
+                            }
+                        }
+                } else {
+                    capMenu
+                }
                 if ourThrottled > 0 {
                     Button("Restore") { monitor.restoreGroup(group) }
                         .buttonStyle(.glass).font(.system(size: UI.caption))

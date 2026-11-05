@@ -26,7 +26,31 @@ struct CapRecord: Codable, Equatable, Identifiable {
     /// You should never be looking at a window that is suspended most of the
     /// time — but that is a reason to stop *enforcing* a cap, not to forget it.
     var paused: Bool = false
+    /// Origin of this cap: "processx" or "asys".
+    var origin: String = "processx"
     var id: String { key }
+
+    enum CodingKeys: String, CodingKey {
+        case key, name, percent, targets, at, achieved, paused, origin
+    }
+
+    init(key: String, name: String, percent: Double, targets: [CapTarget], at: Date,
+         achieved: Double = 0, paused: Bool = false, origin: String = "processx") {
+        self.key = key; self.name = name; self.percent = percent; self.targets = targets
+        self.at = at; self.achieved = achieved; self.paused = paused; self.origin = origin
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        name = try c.decode(String.self, forKey: .name)
+        percent = try c.decode(Double.self, forKey: .percent)
+        targets = try c.decode([CapTarget].self, forKey: .targets)
+        at = try c.decode(Date.self, forKey: .at)
+        achieved = try c.decodeIfPresent(Double.self, forKey: .achieved) ?? 0
+        paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
+        origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? "processx"
+    }
 }
 
 /// The on-disk list of what is currently suspended-and-resumed by us.
@@ -226,6 +250,21 @@ final class Capper: @unchecked Sendable {
 
     func snapshot() -> [CapRecord] {
         queue.sync { caps.values.map(\.record).sorted { $0.at > $1.at } }
+    }
+
+    /// Reconcile in-memory caps with `caps.json` on disk.
+    /// If an external tool (like agentic-sysadmin) cleared or modified a cap from disk,
+    /// drop the in-memory cap so its duty-cycle loop immediately terminates and processes are resumed.
+    func reconcileWithDisk() {
+        queue.async {
+            let onDisk = CapPersistence.read()
+            let onDiskKeys = Set(onDisk.map(\.key))
+            for key in Array(self.caps.keys) {
+                if !onDiskKeys.contains(key) {
+                    self.clearLocked(key)
+                }
+            }
+        }
     }
 
     // MARK: writes

@@ -39,6 +39,8 @@ final class Monitor: ObservableObject {
     private(set) var throttled: [ThrottleRecord] = []
     /// Groups currently held under a hard CPU cap (suspend/resume duty cycle).
     private(set) var caps: [CapRecord] = []
+    /// External caps currently held by agentic-sysadmin (asys).
+    private(set) var asysCaps: [String: AsysBridge.ActiveCap] = [:]
     @Published var search: String = "" { didSet { refreshVisible() } }
     @Published var showSystem = false { didSet { refreshVisible() } }
     /// Set by clicking the "Slowed down" card: restrict the table to groups
@@ -508,7 +510,36 @@ final class Monitor: ObservableObject {
     /// CPU column, so "cap at 25%" and "25.0%" in the table mean the same thing.
     static let capChoices: [Double] = [5, 10, 25, 50]
 
-    func cap(forKey key: String) -> CapRecord? { caps.first { $0.key == key } }
+    func cap(forKey key: String) -> CapRecord? {
+        if let local = caps.first(where: { $0.key == key }) {
+            return local
+        }
+        guard let g = model.group(for: key) else { return nil }
+        let normName = g.name.lowercased()
+        if let asys = asysCaps[normName] ?? asysCaps.values.first(where: {
+            $0.label.lowercased() == normName || normName.contains($0.label.lowercased())
+        }) {
+            let stagePct: Double
+            if asys.stage == "hard" {
+                stagePct = 25.0
+            } else if asys.stage == "soft" {
+                stagePct = 50.0
+            } else {
+                stagePct = Double(asys.stage) ?? 25.0
+            }
+            return CapRecord(
+                key: key,
+                name: g.name,
+                percent: stagePct,
+                targets: asys.pids.map { CapTarget(pid: $0, path: executablePath(of: $0) ?? "") },
+                at: asys.since,
+                achieved: asys.cpuPct,
+                paused: model.isFront(key),
+                origin: "asys"
+            )
+        }
+        return nil
+    }
     func isCapped(_ key: String) -> Bool { cap(forKey: key) != nil }
 
     /// Why this group can't be capped, or nil if it can. Drives both the menu's
@@ -553,12 +584,21 @@ final class Monitor: ObservableObject {
     func clearCap(key: String, name: String) {
         capper.clear(key)
         caps = capper.snapshot()
+        let normName = name.lowercased()
+        if let matching = asysCaps.first(where: { $0.key == normName || $0.value.label.lowercased() == normName || normName.contains($0.key) }) {
+            AsysBridge.uncap(label: matching.value.label, pids: matching.value.pids)
+            asysCaps.removeValue(forKey: matching.key)
+        } else {
+            AsysBridge.uncap(label: name, pids: [])
+        }
         lastMessage = "Cap removed from \(name) — running at full speed again"
     }
 
     func clearAllCaps() {
         capper.clearAll()
         caps = capper.snapshot()
+        AsysBridge.uncapAll(activeCaps: Array(asysCaps.values))
+        asysCaps.removeAll()
         lastMessage = "All caps removed"
     }
 
@@ -572,6 +612,8 @@ final class Monitor: ObservableObject {
     /// CLI session runs in — silently threw the cap away. The cap resumes by
     /// itself once the app leaves the front.
     private func reconcileCaps() {
+        capper.reconcileWithDisk()
+        asysCaps = AsysBridge.readActiveCaps()
         guard !caps.isEmpty else { return }
 
         var fresh: [String: [CapTarget]] = [:]

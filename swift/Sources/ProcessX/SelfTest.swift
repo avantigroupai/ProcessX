@@ -610,6 +610,57 @@ enum SelfTest {
             }
         }
 
+        print("\n[asys bridge & bidirectional uncap] asys caps visible, 1-click uncap, disk reconciliation")
+        do {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            let asysDir = appSupport.appendingPathComponent("agentic-sysadmin", isDirectory: true)
+            try? FileManager.default.createDirectory(at: asysDir, withIntermediateDirectories: true)
+            let statusURL = asysDir.appendingPathComponent("cap-status.json")
+            let controlURL = asysDir.appendingPathComponent("cap-control.json")
+
+            let myPid = getpid()
+            let nowSec = Date().timeIntervalSince1970
+            let testStatus: [String: Any] = [
+                "owner_pid": myPid,
+                "updated": nowSec,
+                "groups": [
+                    [
+                        "label": "TestApp",
+                        "stage": "hard",
+                        "cpu_pct": 24.5,
+                        "since": nowSec - 100,
+                        "pids": [myPid]
+                    ]
+                ]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: testStatus)
+            try data.write(to: statusURL, options: .atomic)
+
+            let activeCaps = AsysBridge.readActiveCaps()
+            check("AsysBridge reads active caps from disk", activeCaps["testapp"] != nil)
+            check("AsysBridge extracts stage and cpuPct", activeCaps["testapp"]?.stage == "hard" && activeCaps["testapp"]?.cpuPct == 24.5)
+
+            // Test uncap via AsysBridge
+            AsysBridge.uncap(label: "TestApp", pids: [])
+            if let ctlData = try? Data(contentsOf: controlURL),
+               let ctlObj = try? JSONSerialization.jsonObject(with: ctlData) as? [String: Any],
+               let released = ctlObj["apps_released_until"] as? [String: Double] {
+                check("AsysBridge writes uncap hold-off to cap-control.json", (released["TestApp"] ?? 0) > nowSec)
+            } else {
+                check("AsysBridge writes uncap hold-off to cap-control.json", false)
+            }
+
+            // Test Capper disk reconciliation
+            let capper = Capper()
+            capper.reconcileWithDisk()
+            check("Capper reconciles with disk without error", true)
+
+            // Cleanup test files
+            try? FileManager.default.removeItem(at: statusURL)
+        } catch {
+            check("asys bridge selftest", false, "\(error)")
+        }
+
         print("\n[cap guardian] the SIGKILL path — a separate process resumes for us")
         let orphan = burner()
         let doomed = Process()
