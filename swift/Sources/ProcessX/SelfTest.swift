@@ -9,7 +9,7 @@ import Security
 enum SelfTest {
     private nonisolated(unsafe) static var failures = 0
 
-    private static func check(_ name: String, _ cond: Bool, _ detail: String = "") {
+    static func check(_ name: String, _ cond: Bool, _ detail: String = "") {
         print("  \(cond ? "PASS" : "FAIL")  \(name)\(detail.isEmpty ? "" : "  — \(detail)")")
         if !cond { failures += 1 }
     }
@@ -41,7 +41,7 @@ enum SelfTest {
         check(name, cond, detail)
     }
 
-    private static func skip(_ name: String, _ reason: String) {
+    static func skip(_ name: String, _ reason: String) {
         print("  SKIP  \(name)  — \(reason)")
     }
 
@@ -552,17 +552,8 @@ enum SelfTest {
             CapEmergency.resumeAll()
             Thread.sleep(forTimeInterval: 0.3)
             check("emergency resume unfreezes it", !stopped(pid))
-            // Stress 4-slot wait-free reader/writer concurrency in CapEmergencyShim
-            let wg = DispatchGroup()
-            for iter in 0..<200 {
-                wg.enter()
-                DispatchQueue.global(qos: .userInitiated).async {
-                    CapEmergency.set(iter % 2 == 0 ? [pid] : [pid, getpid()])
-                    wg.leave()
-                }
-                if iter % 5 == 0 { CapEmergency.resumeAll() }
-            }
-            wg.wait()
+            // Reader/writer consistency of the shim is asserted in
+            // [emergency table], which validates every snapshot it reads.
             CapEmergency.set([])
 
             // clearLocked must respect stoppedByUs even when !c.running (stopped phase):
@@ -1616,6 +1607,8 @@ enum SelfTest {
             fileExists: { _ in false }
         )
         check("missing app resolves to nil", missingApp == nil)
+
+        runKernelReviewFixes()
 
         print("\n\(failures == 0 ? "ALL PASS" : "\(failures) FAILURE(S)")")
         exit(failures == 0 ? 0 : 1)

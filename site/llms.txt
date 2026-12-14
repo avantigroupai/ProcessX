@@ -16,8 +16,8 @@
 - **Category:** macOS process explorer / process monitor / task manager / system monitor / process priority manager / CPU throttling utility
 - **Price:** Free, open source
 - **Platform:** macOS. The native menu-bar app targets macOS 26 (Swift 6.2 toolchain); the local web app needs Node 18+. Both work on Apple Silicon and Intel.
-- **Latest version:** 1.2.9
-- **Download (notarized, universal):** https://github.com/avantigroupai/ProcessX/releases/download/v1.2.9/ProcessX-1.2.9-universal.dmg — a disk image; open it and drag ProcessX to the Applications folder beside it. The image and the app inside are each signed, notarized and stapled by Apple, so it opens with no Gatekeeper warning even on a first launch with no network; runs on Apple Silicon and Intel. A zip is also published at https://github.com/avantigroupai/ProcessX/releases/download/v1.2.9/ProcessX-1.2.9-universal.zip
+- **Latest version:** 1.2.10
+- **Download (notarized, universal):** https://github.com/avantigroupai/ProcessX/releases/download/v1.2.10/ProcessX-1.2.10-universal.dmg — a disk image; open it and drag ProcessX to the Applications folder beside it. The image and the app inside are each signed, notarized and stapled by Apple, so it opens with no Gatekeeper warning even on a first launch with no network; runs on Apple Silicon and Intel. A zip is also published at https://github.com/avantigroupai/ProcessX/releases/download/v1.2.10/ProcessX-1.2.10-universal.zip
 - **Source:** https://github.com/avantigroupai/ProcessX
 - **Website:** https://avantigroupai.github.io/processx-web/
 - **Privacy:** No telemetry, no network calls, no account, no background daemon
@@ -42,7 +42,7 @@ receives CPU, disk I/O and timer priority only when nothing in the foreground
 wants them. Setting it is symmetric and unprivileged:
 
 - **Slow down:** `setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)` (native build) or `taskpolicy -b -p PID` (web build)
-- **Restore:** the same call with `PRIO_DARWIN_NONE`, or `taskpolicy -B`
+- **Restore:** the same call with `0` (clears the background band; macOS defines no named constant for it), or `taskpolicy -B`
 
 This is deliberately **not** `renice`. An unprivileged user can raise a nice
 value but can never lower it again without root, making `renice` a one-way door.
@@ -62,7 +62,21 @@ closed loop that measures the group's actual CPU each period and adjusts. It is
 off by default, set per app, never applied to the foreground app, system
 processes, media/call apps, terminals or shells, and paused automatically while
 the app is in front (1.2.5+: the cap is kept and resumes when the app leaves the
-front, rather than being discarded).
+front, rather than being discarded). A job your shell manages is never
+hard-capped (a stop would make the shell report it as suspended); use Slow
+Down for those.
+
+Crash safety has four layers (1.2.10):
+1. The pid record is written before the first SIGSTOP, and no record means no cap.
+2. An async-signal-safe, lock-free, single-writer resume table runs on an
+   alternate signal stack. It covers SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT/SIGSYS,
+   SIGTRAP (Swift runtime traps), SIGEMT/SIGXCPU/SIGXFSZ/SIGPIPE,
+   SIGTERM/SIGINT/SIGHUP/SIGQUIT, and stack overflow.
+3. A kqueue guardian runs under its own executable name
+   (`Contents/Helpers/processx-capguard`), so `killall -9 ProcessX` does not kill it.
+4. Orphans are released at the next launch.
+
+Every layer resumes only processes ProcessX itself stopped that are still stopped.
 
 ## What makes it different
 
@@ -101,8 +115,8 @@ browser. Therefore:
 
 ## Verification
 
-- The web build ships a zero-dependency harness (`node qa/qa.mjs`) with **179 checks** across eight areas: API contract, CSRF matrix, DNS rebinding, path traversal, fuzzing, performance, end-to-end, and WCAG AA contrast computed from the CSS tokens in both themes. It spawns its own server on a private port with an isolated state file and only ever throttles a sacrificial process it spawned itself.
-- The native build ships `swift run -c release ProcessX --selftest` with **217 checks** against real syscalls: it spawns its own busy child, throttles it through the same code path a button click uses, and asserts the kernel moved it to the background band and back.
+- The web build ships a zero-dependency harness (`node qa/qa.mjs`) with **214 checks**: API contract, CSRF matrix, DNS rebinding, path traversal, fuzzing, performance, end-to-end, PID identity (comm + start time) and legacy state migration, and WCAG AA contrast computed from the CSS tokens in both themes. It spawns its own server on a private port with an isolated state file and only ever throttles a sacrificial process it spawned itself.
+- The native build ships `swift run -c release ProcessX --selftest` with **~320 checks** against real syscalls: it spawns its own busy child, throttles it through the same code path a button click uses, and asserts the kernel moved it to the background band and back.
 
 ## Known limitations
 

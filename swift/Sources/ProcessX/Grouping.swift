@@ -16,6 +16,13 @@ struct ProcGroup: Identifiable {
     var procs: [ProcSample] = []
     var isSystem: Bool = true
     var isCritical: Bool = false
+    /// For a terminal-hosted CLI: the shell (zsh, bash, login, tmux …) whose
+    /// child the session root is — i.e. the session is that shell's job. nil
+    /// when the terminal runs the session directly. A job-controlling shell
+    /// waits on its foreground job with `WUNTRACED`, so a SIGSTOP from a cap
+    /// hands the terminal back to the shell and leaves the job in the
+    /// background, where it stops itself on `SIGTTOU`/`SIGTTIN`.
+    var jobControlShell: String? = nil
     /// How many of `procs` **ProcessX** has throttled. Filled in by `Monitor`
     /// once per tick, because the answer lives in the throttle store rather than
     /// in the process table.
@@ -120,10 +127,12 @@ enum Grouping {
         var order: [String] = []
         var appNameCache: [String: String?] = [:]
 
-        func assign(_ p: ProcSample, key: String, name: String, kind: GroupKind, parentKey: String?) {
+        func assign(_ p: ProcSample, key: String, name: String, kind: GroupKind, parentKey: String?,
+                    jobControlShell: String? = nil) {
             if groups[key] == nil {
                 groups[key] = ProcGroup(key: key, name: name, kind: kind, parentKey: parentKey,
-                                        isCritical: Policy.critical.contains(name))
+                                        isCritical: Policy.critical.contains(name),
+                                        jobControlShell: jobControlShell)
                 order.append(key)
             }
             groups[key]!.cpu += p.cpuPct
@@ -175,8 +184,12 @@ enum Grouping {
                         break
                     }
                     if let si = sessionIdx {
+                        // Everything between the session root and the terminal is
+                        // a shell (that is how the root was found), so the root's
+                        // parent is a shell unless the terminal launched it directly.
+                        let jobShell = si + 1 < ai ? baseName(chain[si + 1].path) : nil
                         assign(p, key: "c:\(chain[si].pid)", name: cliTitle(chain[si]),
-                               kind: .cli, parentKey: "a:\(app)")
+                               kind: .cli, parentKey: "a:\(app)", jobControlShell: jobShell)
                         continue
                     }
                 }

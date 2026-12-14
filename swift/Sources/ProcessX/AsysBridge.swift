@@ -56,8 +56,13 @@ enum AsysBridge {
         return found
     }
 
+    /// Self-test hook: read and write asys state here instead of the real
+    /// `~/Library/Application Support/agentic-sysadmin`. Production leaves it nil.
+    nonisolated(unsafe) static var stateDirOverride: URL?
+
     private static var asysStateDir: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        if let o = stateDirOverride { return o }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("agentic-sysadmin", isDirectory: true)
     }
 

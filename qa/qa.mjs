@@ -545,10 +545,120 @@ function suiteStatic() {
 }
 
 // ------------------------------------------------------------------------- driver
+// ---- v1.2.10: pid identity is comm + start time, not comm alone (P2-11) -----
+async function restartServer(mutateState) {
+  stopping = true;
+  await new Promise((res) => { child.once('exit', res); child.kill('SIGTERM'); });
+  stopping = false;
+  if (mutateState) mutateState();
+  await startServer();
+}
+
+async function suiteIdentity() {
+  suite('ident', 'PID identity: comm + lstart (recycled same-binary pid is never restored)');
+  const actions = require(path.join(ROOT, 'lib', 'actions.js'));
+  const sample = require(path.join(ROOT, 'lib', 'sample.js'));
+  const node = '/opt/homebrew/bin/node';
+  check(typeof actions.isSameIdentity === 'function', 'exports isSameIdentity');
+  if (typeof actions.isSameIdentity === 'function' && typeof actions.liveIdentity === 'function') {
+    eq(actions.isSameIdentity({ comm: node, lstart: 'Mon Dec 14 13:48:02 2026' },
+      { comm: node, lstart: 'Mon Dec 14 13:48:01 2026' }), false,
+    'same binary, different start time is a different process');
+    eq(actions.isSameIdentity({ comm: node, lstart: 'Mon Dec 14 13:48:01 2026' },
+      { comm: node, lstart: 'Mon Dec 14  13:48:01 2026' }), true, 'same comm + same lstart matches (whitespace-normalised)');
+    eq(actions.isSameIdentity({ comm: '/usr/bin/git', lstart: 'x' }, { comm: '/opt/homebrew/bin/git', lstart: 'x' }), false,
+      'different binary never matches');
+    eq(actions.isSameIdentity(null, { comm: node }), false, 'missing live process never matches');
+    const parsed = sample.parsePsLine('  108     1     0   0.0  1234   0 Sat Dec  5 03:12:57 2026     /usr/libexec/logd');
+    check(parsed && parsed.pid === 108 && parsed.lstart === 'Sat Dec 5 03:12:57 2026' && parsed.comm === '/usr/libexec/logd',
+      'ps line with lstart parses pid, lstart and comm', JSON.stringify(parsed));
+  
+    const sl = spawn('/bin/sleep', ['30']);
+    await sleep(200);
+    const live = await actions.liveIdentity(sl.pid);
+    check(live && /^\w{3} \w{3} \d{1,2} \d\d:\d\d:\d\d \d{4}$/.test(live.lstart), 'liveIdentity reads a C-locale lstart', JSON.stringify(live));
+    if (live) eq(actions.isSameIdentity(live, { comm: live.comm, lstart: live.lstart }), true, 'live process matches its own record');
+    try { sl.kill('SIGKILL'); } catch { /* gone */ }
+  }
+
+  if (os.platform() !== 'darwin') { skip('recycled-pid restore e2e', 'not macOS'); return; }
+  // End to end: throttle a sacrificial child, then rewrite its record's start
+  // time — exactly what a recycled pid running the same binary looks like —
+  // and ask the server to restore it. It must refuse and drop the record.
+  const victim = spawn('node', ['-e', 'setTimeout(()=>{},60000)'], { stdio: 'ignore' });
+  const pid = victim.pid;
+  const pri = async () => Number((await run('/bin/ps', ['-o', 'pri=', '-p', String(pid)])).out.trim());
+  try {
+    await sleep(600);
+    const slow = await req('POST', '/api/deprioritize', { headers: sameOrigin, body: { pids: [pid] } });
+    if (!check((slow.json?.applied || []).some((a) => a.pid === pid), 'sacrificial node throttled', JSON.stringify(slow.json))) return;
+    const st = JSON.parse(fs.readFileSync(STATE, 'utf8'));
+    const rec = (st.bg || []).find((b) => b.pid === pid);
+    check(rec && typeof rec.lstart === 'string' && rec.lstart.length >= 20, 'state record carries lstart', JSON.stringify(rec));
+    await restartServer(() => {
+      const s2 = JSON.parse(fs.readFileSync(STATE, 'utf8'));
+      for (const b of s2.bg || []) if (b.pid === pid) b.lstart = 'Thu Jan  1 00:00:01 2026';
+      fs.writeFileSync(STATE, JSON.stringify(s2), { mode: 0o600 });
+    });
+    const rest = await req('POST', '/api/restore', { headers: sameOrigin, body: { pids: [pid] } });
+    check(!(rest.json?.restored || []).some((r) => r.pid === pid), 'restore refuses a same-comm pid whose start time differs',
+      JSON.stringify(rest.json));
+    check((await pri()) <= 4, 'the process was left in the background band', `pri=${await pri()}`);
+    const st3 = JSON.parse(fs.readFileSync(STATE, 'utf8'));
+    check(!(st3.bg || []).some((b) => b.pid === pid), 'the mismatched record was dropped');
+  } finally {
+    await run('/usr/sbin/taskpolicy', ['-B', '-p', String(pid)]);
+    try { victim.kill('SIGKILL'); } catch { /* gone */ }
+  }
+}
+
+// ---- v1.2.10: legacy <repo>/.processx-state.json migrates once (P2-8) -------
+async function suiteMigrate() {
+  suite('migrate', 'Legacy state file migration');
+  const state = require(path.join(ROOT, 'lib', 'state.js'));
+  check(typeof state.migrateLegacyState === 'function', 'exports migrateLegacyState');
+  if (typeof state.migrateLegacyState !== 'function') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'px-migrate-'));
+  try {
+    const legacy = path.join(dir, 'legacy.json');
+    const target = path.join(dir, 'support', 'state.json');
+    fs.writeFileSync(legacy, JSON.stringify({
+      bg: [{ pid: 4242, comm: '/bin/sleep', name: 'sleep', ts: 1, origin: 'manual' }, { pid: -1, comm: 'bad' }],
+      config: { auto: true, cpuThreshold: 40 },
+    }));
+    const r1 = state.migrateLegacyState(legacy, target);
+    check(r1.migrated && r1.records === 1, 'legacy records migrate (invalid ones dropped)', JSON.stringify(r1));
+    const t1 = JSON.parse(fs.readFileSync(target, 'utf8'));
+    check(t1.bg.length === 1 && t1.bg[0].pid === 4242, 'migrated throttle record present in the new file');
+    check(t1.config.auto === true && t1.config.cpuThreshold === 40, 'legacy config carried over when the new file had none');
+    check(!fs.existsSync(legacy), 'legacy file unlinked after the write');
+    eq(fs.statSync(target).mode & 0o777, 0o600, 'migrated file is mode 0600');
+    eq(state.migrateLegacyState(legacy, target).migrated, false, 'second run is a no-op');
+
+    fs.writeFileSync(legacy, JSON.stringify({ bg: [{ pid: 4242, comm: '/bin/OLD' }, { pid: 5151, comm: '/bin/cat' }],
+      config: { auto: false, cpuThreshold: 90 } }));
+    state.migrateLegacyState(legacy, target);
+    const t2 = JSON.parse(fs.readFileSync(target, 'utf8'));
+    const byPid = new Map(t2.bg.map((b) => [b.pid, b]));
+    check(byPid.get(4242)?.comm === '/bin/sleep' && byPid.get(5151)?.comm === '/bin/cat',
+      'merge keeps the new file on conflicts and adds legacy-only records');
+    check(t2.config.cpuThreshold === 40, 'existing config is not overwritten by the legacy one');
+
+    const real = path.join(dir, 'elsewhere.json');
+    fs.writeFileSync(real, JSON.stringify({ bg: [{ pid: 7, comm: 'x' }] }));
+    fs.symlinkSync(real, legacy);
+    eq(state.migrateLegacyState(legacy, target).migrated, false, 'a symlinked legacy file is refused');
+    check(fs.lstatSync(legacy).isSymbolicLink(), 'and left in place');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 const SUITES = [
   ['smoke', suiteSmoke], ['sec-csrf', suiteCsrf], ['sec-rebind', suiteRebind],
   ['sec-static', suiteTraversal], ['fuzz', suiteFuzz], ['perf', suitePerf],
-  ['e2e', suiteE2E], ['unit', suiteUnit], ['a11y-contrast', suiteContrast],
+  ['e2e', suiteE2E], ['ident', suiteIdentity], ['migrate', suiteMigrate],
+  ['unit', suiteUnit], ['a11y-contrast', suiteContrast],
   ['static', suiteStatic],
 ];
 

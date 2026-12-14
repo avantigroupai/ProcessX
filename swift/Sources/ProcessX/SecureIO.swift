@@ -35,16 +35,19 @@ enum SecureIO {
     }
 
     /// Atomic replace. The final inode is chmod'd only when it is a regular file,
-    /// so a symlink at `url` is not followed.
-    static func writeAtomically(_ data: Data, to url: URL, mode: mode_t = 0o600) {
+    /// so a symlink at `url` is not followed. Returns false when the data did not
+    /// reach disk (or did not land as a regular file).
+    @discardableResult
+    static func writeAtomically(_ data: Data, to url: URL, mode: mode_t = 0o600) -> Bool {
         do {
             try data.write(to: url, options: .atomic)
         } catch {
-            return
+            return false
         }
         var st = stat()
-        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return }
+        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
         _ = chmod(url.path, mode)
+        return true
     }
 
     /// Open `path` for append. `O_NOFOLLOW` rejects a symlink. Returns -1 on failure.

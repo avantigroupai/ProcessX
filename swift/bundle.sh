@@ -34,6 +34,17 @@ else
 fi
 echo "architectures: $(lipo -archs "$APP/Contents/MacOS/ProcessX")"
 
+# The cap guardian ships as its own executable name. It is the same Mach-O, but
+# the kernel's p_comm is taken from the exec'd file name, and p_comm is what
+# `killall`/`pkill -x ProcessX` match. A guardian exec'd from MacOS/ProcessX is
+# called "ProcessX" too, so the one command a user reaches for when the app
+# hangs (`killall -9 ProcessX`) took the guardian down with it — leaving every
+# duty-cycled process SIGSTOPped. As "processx-capguard" (p_comm
+# "processx-capgua") it survives that and resumes them. The self-test's
+# [guardian name] section asserts the helper is present in a bundled build.
+mkdir -p "$APP/Contents/Helpers"
+cp "$APP/Contents/MacOS/ProcessX" "$APP/Contents/Helpers/processx-capguard"
+
 # App icon (regenerate with assets/build_icon.sh). Named AppIcon.icns to match
 # CFBundleIconFile below.
 if [ -f AppIcon.icns ]; then
@@ -52,8 +63,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>dev.honato.processx</string>
   <key>CFBundleExecutable</key><string>ProcessX</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.2.9</string>
-  <key>CFBundleVersion</key><string>1.2.9</string>
+  <key>CFBundleShortVersionString</key><string>1.2.10</string>
+  <key>CFBundleVersion</key><string>1.2.10</string>
   <!-- Liquid Glass requires macOS 26. -->
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <!-- No LSUIElement: this is a real windowed app with a Dock icon.
@@ -89,7 +100,10 @@ SIGN_ID="${SIGN_ID:-$(security find-identity -v -p codesigning 2>/dev/null \
 if [ -n "$SIGN_ID" ] && [ "$SIGN_ID" != "-" ]; then
   # --options runtime is mandatory for notarization. --timestamp too: without a
   # secure timestamp the signature stops validating when the cert expires.
-  # No --deep: Apple deprecated it, and this bundle is a single executable.
+  # No --deep: Apple deprecated it. The one piece of nested code — the cap
+  # guardian helper in Contents/Helpers — is signed explicitly, inside-out,
+  # before the bundle (the outer signature seals the helper's). It gets no
+  # entitlements: it only reads its target list and sends SIGCONT to its own uid.
   # The entitlements are not optional decoration: --options runtime blocks Apple
   # Events, and ProcessX sends them to read browser tabs. Signing hardened
   # without them ships a build whose tab feature fails with the same error code
@@ -105,9 +119,14 @@ if [ -n "$SIGN_ID" ] && [ "$SIGN_ID" != "-" ]; then
   # the *running binary's own* embedded entitlements and fails the build if the
   # apple-events entitlement is missing from a hardened signature.
   codesign --force --sign "$SIGN_ID" --options runtime --timestamp \
+           --identifier dev.honato.processx.capguard \
+           "$APP/Contents/Helpers/processx-capguard"
+  codesign --force --sign "$SIGN_ID" --options runtime --timestamp \
            --entitlements "$ENTITLEMENTS" "$APP"
   echo "signed: $SIGN_ID"
 else
+  codesign --force --sign - --identifier dev.honato.processx.capguard \
+           "$APP/Contents/Helpers/processx-capguard" 2>/dev/null || true
   codesign --force --sign - "$APP" 2>/dev/null || echo "note: ad-hoc signing skipped"
   echo "signed: ad-hoc (local use only — a download would be blocked)"
 fi

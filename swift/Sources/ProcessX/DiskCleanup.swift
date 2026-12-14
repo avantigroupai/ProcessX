@@ -108,12 +108,39 @@ enum DiskCleanupEngine {
         }
     }
 
+    /// What a cleanup run did, with measured and estimated bytes kept apart.
+    ///
+    /// `measuredFreeDeltaBytes` is the volume's free space after minus before:
+    /// the only number that says what was actually reclaimed. It can be smaller
+    /// than what was unlinked (hard links such as pnpm's store, APFS clones, and
+    /// blocks pinned by local Time Machine snapshots free nothing) and it is
+    /// moved by anything else writing to the disk meanwhile.
+    /// `estimatedUnlinkedBytes` is the logical size of the files unlinked — an
+    /// upper-bound estimate, labelled as such wherever it is shown.
     struct ExecutionResult: Equatable, Sendable {
         let beforeFreeBytes: UInt64
-        let reclaimedBytes: UInt64
         let afterFreeBytes: UInt64
+        let measuredFreeDeltaBytes: Int64
+        let estimatedUnlinkedBytes: UInt64
         let deletedFiles: Int
         let errors: [String]
+
+        /// Measured reclaimed space, floored at zero.
+        var measuredReclaimedBytes: UInt64 {
+            measuredFreeDeltaBytes > 0 ? UInt64(measuredFreeDeltaBytes) : 0
+        }
+    }
+
+    /// Build the result from the two free-space readings and the unlink tally.
+    /// Never folds the estimate into the measured figure.
+    static func summarize(beforeFreeBytes: UInt64, afterFreeBytes: UInt64,
+                          estimatedUnlinkedBytes: UInt64, deletedFiles: Int,
+                          errors: [String]) -> ExecutionResult {
+        let delta = Int64(clamping: Int128(afterFreeBytes) - Int128(beforeFreeBytes))
+        return ExecutionResult(beforeFreeBytes: beforeFreeBytes, afterFreeBytes: afterFreeBytes,
+                               measuredFreeDeltaBytes: delta,
+                               estimatedUnlinkedBytes: estimatedUnlinkedBytes,
+                               deletedFiles: deletedFiles, errors: errors)
     }
 
     // MARK: - Hard Safety Denylist
@@ -502,17 +529,11 @@ enum DiskCleanupEngine {
             }
 
             let afterDisk = SystemStats.disk()
-            let actualDelta = afterDisk.availableBytes > beforeFreeBytes
-                ? (afterDisk.availableBytes - beforeFreeBytes)
-                : estimatedReclaimed
-
-            return ExecutionResult(
-                beforeFreeBytes: beforeFreeBytes,
-                reclaimedBytes: max(actualDelta, estimatedReclaimed),
-                afterFreeBytes: afterDisk.availableBytes,
-                deletedFiles: deletedFiles,
-                errors: errors
-            )
+            return summarize(beforeFreeBytes: beforeFreeBytes,
+                             afterFreeBytes: afterDisk.availableBytes,
+                             estimatedUnlinkedBytes: estimatedReclaimed,
+                             deletedFiles: deletedFiles,
+                             errors: errors)
         }.value
     }
 

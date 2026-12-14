@@ -72,7 +72,7 @@ the Trash (settings live in `defaults delete dev.honato.processx`).
 ## Verify
 
 ```sh
-swift run -c release ProcessX --selftest        # 101 checks, real syscalls
+swift run -c release ProcessX --selftest        # ~320 checks, real syscalls
 swift run -c release ProcessX --render out.png --dark   # rasterise the UI
 swift run -c release ProcessX --render out.png --window --width 1440   # whole window at a given width
 ```
@@ -88,7 +88,12 @@ SIGSTOP/SIGCONT duty cycle, kills a stand-in parent to prove the guardian resume
 after a `SIGKILL`, and checks nothing is left suspended afterwards. Quit is
 exercised the same way: its own children are ended by `SIGTERM`, one of them
 suspended first (the capped-app case), and one that traps `SIGTERM` to prove
-Force Quit is the rung that always works.
+Force Quit is the rung that always works. The kernel-review checks (1.2.10) crash
+real children with a Swift force-unwrap (`SIGTRAP`) and a stack overflow and
+assert that the emergency handler resumed their stopped target. They also check
+the guardian's `p_comm` against `pgrep -x`/`pgrep -f ProcessX`, race the
+emergency table with concurrent writers and validating readers, and confirm
+that recovery leaves a process stopped by someone else alone.
 
 Checks that assert an **absolute CPU percentage** report `SKIP` rather than `FAIL`
 when the machine has more than 1.5 runnable threads per core: a spinning child
@@ -221,7 +226,19 @@ and a button you pressed is a decision, not a surprise.
   than the rest: no override for media and call apps, no terminals or shells,
   nothing already suspended by something else, never the foreground group, and
   paused the moment the app comes to the front — kept, not forgotten, and
-  enforced again once it leaves. A cap survives nothing — the
-  pid list is written to disk before the first `SIGSTOP`, a signal handler
-  resumes on any catchable fatal signal, and a detached guardian process resumes
-  after a `SIGKILL`.
+  enforced again once it leaves. A shell's job (a CLI whose session root's
+  parent is zsh/bash/fish/…) is refused, and you're pointed to Slow Down: a hard
+  stop would make the shell report it as suspended. A cap survives nothing:
+  1. The pid list is written to disk before the first `SIGSTOP`, and a cap
+     whose record can't be written is refused.
+  2. A signal handler on an alternate stack resumes on any catchable fatal
+     signal (`SIGTRAP`/`SIGEMT`/`SIGXCPU`/`SIGXFSZ`/`SIGPIPE` included). Its
+     table is lock-free and single-writer.
+  3. A detached guardian, `Contents/Helpers/processx-capguard`, resumes after a
+     `SIGKILL`. Its own exe name keeps it out of `killall`/`pkill -x ProcessX`,
+     and its pid list travels in the environment, not argv, so `pkill -f`
+     misses it too.
+  4. The next launch releases orphans.
+
+  Every layer resumes only pids ProcessX itself stopped that are still
+  `SSTOP`.

@@ -278,13 +278,14 @@ struct EmergencyCleanupSheet: View {
                 deltaCard("Before Free", SystemStats.formatSize(result.beforeFreeBytes), .secondary)
                 Image(systemName: "arrow.right")
                     .foregroundStyle(.secondary)
-                deltaCard("Reclaimed", DiskCleanupEngine.formatByteTally(result.reclaimedBytes), .green)
+                deltaCard("Reclaimed (measured)", DiskCleanupEngine.formatByteTally(result.measuredReclaimedBytes), .green)
                 Image(systemName: "arrow.right")
                     .foregroundStyle(.secondary)
                 deltaCard("After Free", SystemStats.formatSize(result.afterFreeBytes), theme.accent)
             }
 
-            Text("Removed \(result.deletedFiles) files. Live SystemStats disk gauge updated.")
+            Text("Removed \(result.deletedFiles) files, about \(DiskCleanupEngine.formatByteTally(result.estimatedUnlinkedBytes)) by file size (estimate). "
+                 + "Reclaimed is the measured change in free space: hard links, APFS clones and local snapshots can keep blocks in use.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 

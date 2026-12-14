@@ -279,6 +279,12 @@ final class Monitor: ObservableObject {
         // died holding, and arm the handlers that resume on the way out.
         Capper.releaseOrphans()
         CapEmergency.install()
+        capper.onPersistFailure = { [weak self] message in
+            MainActor.assumeIsolated {
+                self?.lastMessage = message
+                if let self { self.caps = self.capper.snapshot() }
+            }
+        }
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -602,6 +608,7 @@ final class Monitor: ObservableObject {
     func capRefusal(_ g: ProcGroup) -> String? {
         if model.isFront(g.key) { return "it's the app you're using" }
         if g.isCritical || !g.actionable { return "it's a protected system process" }
+        if let why = Policy.capGroupRefusal(g) { return why }
         if capTargets(g).isEmpty {
             let first = g.procs.compactMap {
                 Policy.capIneligibleReason($0, myUID: myUID, selfPID: selfPID)
@@ -642,16 +649,18 @@ final class Monitor: ObservableObject {
         if let matching = AsysBridge.cap(named: name, in: asysCaps) {
             AsysBridge.uncap(label: matching.label, held: matching.held)
             asysCaps.removeValue(forKey: matching.label.lowercased())
-        } else if AsysBridge.isSafeLabel(name) {
-            AsysBridge.uncap(label: name, held: [])
         }
+        // No asys cap matched: leave asys alone. Writing a release hold-off for an
+        // app asys never capped would silently disable its policy for 30 minutes.
         lastMessage = "Cap removed from \(name) — running at full speed again"
     }
 
     func clearAllCaps() {
         capper.clearAll()
         caps = capper.snapshot()
-        AsysBridge.uncapAll(activeCaps: Array(asysCaps.values))
+        if !asysCaps.isEmpty {
+            AsysBridge.uncapAll(activeCaps: Array(asysCaps.values))
+        }
         asysCaps.removeAll()
         lastMessage = "All caps removed"
     }

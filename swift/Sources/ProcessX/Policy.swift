@@ -79,6 +79,23 @@ enum Policy {
         return nil
     }
 
+    /// Why a whole *group* may not be capped, beyond its processes' own
+    /// eligibility, or nil if it may.
+    ///
+    /// A terminal-hosted CLI session that is a shell's job is refused: the shell
+    /// waits on its foreground job with `WUNTRACED`, so the first SIGSTOP of a
+    /// duty cycle makes it print "suspended", take the terminal back and leave
+    /// the job in the background — where a TUI (Claude Code, Codex, an editor)
+    /// then stops itself on `SIGTTOU`/`SIGTTIN` and stays stopped until you type
+    /// `fg`. Slow Down (`PRIO_DARWIN_BG`) has no job-control side effects.
+    static func capGroupRefusal(_ g: ProcGroup) -> String? {
+        if g.kind == .cli, let shell = g.jobControlShell {
+            return "it's a job of \(shell) in your terminal — a hard cap would make \(shell) "
+                + "suspend it. Use Slow Down instead"
+        }
+        return nil
+    }
+
     /// Why this process may not be *capped*, or nil if it may.
     ///
     /// Strictly narrower than `ineligibleReason`, because a cap suspends rather

@@ -122,9 +122,22 @@ enum SystemIntegrations {
     }
 
     private static func runAsysDevScanSync(cli: String, timeoutSeconds: TimeInterval) -> AsysScanOutput {
+        runDevScanSync(executable: cli,
+                       arguments: ["dev-scan", "--json", "--no-probes", "--budget-secs", "12"],
+                       timeoutSeconds: timeoutSeconds)
+    }
+
+    /// Run a dev-scan style command and parse its JSON.
+    ///
+    /// Both pipes are drained on their own threads *while* the child runs. Waiting
+    /// for exit first and reading afterwards deadlocks as soon as the child writes
+    /// more than the pipe buffer (16–64 KiB): it blocks in write(2), we block on
+    /// its exit, and the scan "times out" with a misleading message.
+    static func runDevScanSync(executable: String, arguments: [String],
+                               timeoutSeconds: TimeInterval) -> AsysScanOutput {
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: cli)
-        proc.arguments = ["dev-scan", "--json", "--no-probes", "--budget-secs", "12"]
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
@@ -139,16 +152,33 @@ enum SystemIntegrations {
             return AsysScanOutput(findings: [], elapsedSecs: 0, errorMessage: "Failed to launch asys: \(error.localizedDescription)")
         }
 
-        if done.wait(timeout: .now() + timeoutSeconds) == .timedOut {
-            proc.terminate()
-            return AsysScanOutput(findings: [], elapsedSecs: timeoutSeconds, errorMessage: "asys dev-scan timed out after \(Int(timeoutSeconds))s.")
+        final class Box: @unchecked Sendable { var data = Data() }
+        let out = Box(), err = Box()
+        let drained = DispatchGroup()
+        for (handle, box) in [(outPipe.fileHandleForReading, out), (errPipe.fileHandleForReading, err)] {
+            drained.enter()
+            DispatchQueue.global(qos: .utility).async {
+                box.data = handle.readDataToEndOfFile()
+                drained.leave()
+            }
         }
 
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        if let parsed = parseAsysDevScanJSON(data) {
+        if done.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            proc.terminate()
+            // The readers finish once the child's ends of the pipes close.
+            _ = drained.wait(timeout: .now() + 2)
+            return AsysScanOutput(findings: [], elapsedSecs: timeoutSeconds, errorMessage: "asys dev-scan timed out after \(Int(timeoutSeconds))s.")
+        }
+        // A grandchild that inherited the pipe can hold it open past the exit;
+        // don't hang on it forever.
+        if drained.wait(timeout: .now() + 5) == .timedOut {
+            return AsysScanOutput(findings: [], elapsedSecs: 0, errorMessage: "asys dev-scan output did not close.")
+        }
+
+        if let parsed = parseAsysDevScanJSON(out.data) {
             return parsed
         }
-        let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+        let errStr = String(data: err.data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let msg = errStr.isEmpty ? "Could not parse asys dev-scan output." : errStr
         return AsysScanOutput(findings: [], elapsedSecs: 0, errorMessage: msg)

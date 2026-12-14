@@ -25,14 +25,14 @@ brew install --cask avantigroupai/tap/processx
 
 ### 2. Direct Notarized `.dmg` (macOS 26+, Apple Silicon & Intel)
 
-Download [`ProcessX-1.2.9-universal.dmg`](https://github.com/avantigroupai/ProcessX/releases/download/v1.2.9/ProcessX-1.2.9-universal.dmg) from [GitHub Releases](https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.9) and drag `ProcessX.app` to `/Applications`.
+Download [`ProcessX-1.2.10-universal.dmg`](https://github.com/avantigroupai/ProcessX/releases/download/v1.2.10/ProcessX-1.2.10-universal.dmg) from [GitHub Releases](https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.10) and drag `ProcessX.app` to `/Applications`.
 
 ## Why no other macOS tool can do a CPU cap like ProcessX
 
 Running parallel **Claude Code**, **Codex**, **Cargo**, and **Playwright** jobs turns modern MacBooks into jet engines — and when free APFS SSD headroom drops, macOS swapfile expansion trashes SLC write cache and stalls the foreground UI.
 
 1. **Reversible `PRIO_DARWIN_BG` (`taskpolicy -b` / `setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)`):** Unlike unprivileged `renice` — a one-way door you can raise without `root` but can never lower back — `PRIO_DARWIN_BG` sets XNU's external background policy (`TASK_POLICY_EXTERNAL`), which is **reversible without `sudo`** for processes you own (without disturbing a process's own `TASK_POLICY_INTERNAL` state). It lowers CPU QoS/priority, nudges `sched_amp` toward efficiency cores (spilling to P-cores if E-cores saturate or importance boosts apply), sets utility-tier disk I/O under contention, and coalesces newly armed timers.
-2. **3-Layer Crash-Safe Hard CPU Cap:** Duty-cycled `SIGSTOP`/`SIGCONT` over 200 ms windows with PID + kernel start-time persistence (`caps.json`) written *before* the first `SIGSTOP`, an async-signal-safe C `sigaction` resume table for catchable fatal signals, and a detached `kqueue` guardian (`ProcessX --cap-guardian`) waiting on `EVFILT_PROC` (`NOTE_EXIT`) so even `kill -9` on ProcessX never leaves a target app frozen.
+2. **4-Layer Crash-Safe Hard CPU Cap:** Duty-cycled `SIGSTOP`/`SIGCONT` over 200 ms windows. (1) PID + kernel start-time persistence (`caps.json`) is written *before* the first `SIGSTOP`, and a cap whose record can't be written is refused rather than applied. (2) An async-signal-safe C `sigaction` resume table (lock-free, single-writer, on an alternate signal stack) resumes on catchable fatal signals: `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGABRT`, `SIGTRAP` (Swift runtime traps), `SIGSYS`, `SIGEMT`, `SIGXCPU`, `SIGXFSZ`, `SIGPIPE`, `SIGTERM`, `SIGHUP`, `SIGINT`, `SIGQUIT`, and stack overflow. (3) A detached `kqueue` guardian (`Contents/Helpers/processx-capguard`) waits on `EVFILT_PROC` (`NOTE_EXIT`). It has its own executable name, so `killall -9 ProcessX` / `pkill -9 ProcessX` don't take it down with the app. (4) On the next launch, ProcessX resumes anything a previous run left stopped. Every layer resumes only pids ProcessX itself stopped that are still in the `SSTOP` state, so a process you `^Z`'d or another tool paused is left alone.
 3. **Swap-vs-APFS Headroom & Emergency Cleanup:** ProcessX pairs priority control with live Swap-vs-SSD headroom diagnostics and a **build-guarded Emergency Cleanup** sheet that safely reclaims gigabytes of idle Cargo, npm/pnpm/Yarn/Bun, and Xcode `DerivedData` caches while **never touching source repos or AI session histories** (`.claude`, `.codex`, `.grok`, `orca`).
 4. **Ecosystem integrations:** Launch **[DiskX](https://avantigroupai.github.io/diskx-web/)** ([GitHub](https://github.com/avantigroupai/DiskX)) for deep APFS/snapshot treemaps or **[ASYS](https://avantihtml.avantigroupai.workers.dev/reports/asys/)** ([GitHub](https://github.com/avantigroupai/asys-releases)) for full system diagnostics directly from the Disk & Swap inspector.
 
@@ -110,13 +110,23 @@ caps) live in `policy.json` and are loaded by the Node server under `lib/`.
   measures the group's real CPU each 200 ms period and adjusts the run window.
   Because a suspended app can't respond, it's gated harder than everything else:
   never the foreground app, never system, media or call apps, never terminals or
-  shells, never a process something else already suspended, paused instantly
+  shells, never a job your shell is managing (a hard stop would make zsh/bash
+  report it as suspended and hand it to `fg`/`bg`; use Slow Down for those),
+  never a process something else already suspended, paused instantly
   when you bring the app to the front (and back on once it leaves), and shown
   behind a one-time explainer.
-  Crash safety is three-layered — the pid list is written to disk *before* the
-  first `SIGSTOP`, a signal handler resumes everything on any catchable fatal
-  signal, and a detached guardian process (`ProcessX --cap-guardian`) waits on the
-  app's exit via `kqueue` and resumes for it after a `SIGKILL`. Deliberately not
+  Crash safety has four layers:
+  - The pid list is written to disk *before* the first `SIGSTOP`. If the write
+    fails, the cap is refused.
+  - A signal handler on an alternate stack resumes everything on any catchable
+    fatal signal, including Swift runtime traps (`SIGTRAP`) and stack overflow.
+  - A detached guardian process (`Contents/Helpers/processx-capguard`) waits on
+    the app's exit via `kqueue` and resumes for it after a `SIGKILL`. Because it
+    has its own executable name, `killall -9 ProcessX` doesn't kill it too.
+  - At the next launch, ProcessX releases anything a previous run left stopped.
+
+  Recovery only `SIGCONT`s pids ProcessX itself stopped that are still stopped,
+  never a process you suspended on purpose. Deliberately not
   in the Node build: an HTTP endpoint that can freeze applications is a worse idea
   than a menu item.
 - **Quit / Force Quit (native app only)** — the power menu on a row, for when
@@ -137,9 +147,11 @@ caps) live in `policy.json` and are loaded by the Node server under `lib/`.
   for the same reason as the cap: an HTTP endpoint that can kill applications is
   a worse idea than a menu item.
 - **Persistence** — applied throttles are recorded in `~/Library/Application Support/ProcessX/.processx-state.json` (mode `0600`)
-  (with the process's command path, so a reused PID is never mis-restored) and
-  survive a server restart. Records for exited processes are pruned
-  automatically.
+  (with the process's command name and start time, so a reused PID is never
+  mis-restored) and survive a server restart. Records for exited processes are
+  pruned automatically. A state file left by pre-1.2.9 builds next to the
+  checkout (`.processx-state.json`) is migrated on first start so its throttled
+  processes can still be restored.
 
 ## API
 
@@ -173,7 +185,7 @@ do by calling `taskpolicy` directly.
 
 - **PID reuse (TOCTOU):** between sampling and the `taskpolicy` call there is a
   millisecond-wide window where a PID could die and be recycled. Persisted
-  records are identity-checked (stored `comm` vs live `comm`) on every sample,
+  records are identity-checked (stored `comm` + start time vs live) on every sample,
   so a stale record is dropped rather than acted on — but the throttle itself is
   not transactional. In practice this requires PID wraparound inside that
   window.
@@ -207,7 +219,7 @@ node qa/qa.mjs --only=sec # only the security suites
 
 A zero-dependency harness ([`qa/qa.mjs`](qa/qa.mjs)) that spins up its own server
 on a private port with an isolated state file (never touching your real
-`.processx-state.json`) and runs ~160 checks across eight areas:
+`.processx-state.json`) and runs 214 checks across these areas:
 
 - **API contract** — snapshot / config shape, cache headers, 404s, static serving.
 - **CSRF** — the full `Sec-Fetch-Site` / `Origin` / `Content-Type` matrix across
@@ -218,6 +230,9 @@ on a private port with an isolated state file (never touching your real
 - **Performance** — cached/forced sample latency, concurrent-sample coalescing.
 - **End-to-end** — spawns a *sacrificial* busy process, throttles and restores it
   through the real `taskpolicy` path, and asserts the state file and self-guard.
+- **Identity & migration** — a record whose stored start time no longer matches
+  the live pid is never restored, and a pre-1.2.9 state file is migrated
+  atomically.
 - **Accessibility** — WCAG AA contrast computed straight from the CSS tokens (both
   themes), plus responsive/a11y/i18n static invariants.
 

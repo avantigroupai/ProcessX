@@ -56,19 +56,31 @@ struct CapRecord: Codable, Equatable, Identifiable {
     var ownerPid: pid_t? = nil
     var ownerStartSec: UInt64? = nil
     var ownerStartUsec: UInt64? = nil
+    /// The pids this cap SIGSTOPs in its stop phase — every target except one
+    /// found already suspended by another tool (lldb, Ctrl-Z, another capper).
+    /// Recovery (guardian, startup) SIGCONTs only these, and only while they are
+    /// actually in SSTOP, so a process someone else stopped stays stopped.
+    ///
+    /// Written whenever the set changes and always *before* a pid is stopped for
+    /// the first time — not at every duty-cycle edge, which would be ten disk
+    /// writes a second. `nil` in a record from a version before 1.2.10, which
+    /// recovery treats as "every target".
+    var stoppedByUs: [pid_t]? = nil
     var id: String { key }
 
     enum CodingKeys: String, CodingKey {
         case key, name, percent, targets, at, achieved, paused, origin
-        case ownerPid, ownerStartSec, ownerStartUsec
+        case ownerPid, ownerStartSec, ownerStartUsec, stoppedByUs
     }
 
     init(key: String, name: String, percent: Double, targets: [CapTarget], at: Date,
          achieved: Double = 0, paused: Bool = false, origin: String = "processx",
-         ownerPid: pid_t? = nil, ownerStartSec: UInt64? = nil, ownerStartUsec: UInt64? = nil) {
+         ownerPid: pid_t? = nil, ownerStartSec: UInt64? = nil, ownerStartUsec: UInt64? = nil,
+         stoppedByUs: [pid_t]? = nil) {
         self.key = key; self.name = name; self.percent = percent; self.targets = targets
         self.at = at; self.achieved = achieved; self.paused = paused; self.origin = origin
         self.ownerPid = ownerPid; self.ownerStartSec = ownerStartSec; self.ownerStartUsec = ownerStartUsec
+        self.stoppedByUs = stoppedByUs
     }
 
     init(from decoder: Decoder) throws {
@@ -84,6 +96,7 @@ struct CapRecord: Codable, Equatable, Identifiable {
         ownerPid = try c.decodeIfPresent(pid_t.self, forKey: .ownerPid)
         ownerStartSec = try c.decodeIfPresent(UInt64.self, forKey: .ownerStartSec)
         ownerStartUsec = try c.decodeIfPresent(UInt64.self, forKey: .ownerStartUsec)
+        stoppedByUs = try c.decodeIfPresent([pid_t].self, forKey: .stoppedByUs)
     }
 }
 
@@ -99,13 +112,17 @@ enum CapPersistence {
         SecureIO.processXSupportDirectory().appendingPathComponent("caps.json")
     }()
 
-    static func write(_ records: [CapRecord]) {
-        guard let data = try? JSONEncoder().encode(records) else { return }
+    /// Returns false when the record did not reach disk. Callers that are about
+    /// to SIGSTOP something must not proceed on false: the guardian can only
+    /// resume what it can read.
+    @discardableResult
+    static func write(_ records: [CapRecord]) -> Bool {
+        guard let data = try? JSONEncoder().encode(records) else { return false }
         let parent = url.deletingLastPathComponent()
         if parent.lastPathComponent == "ProcessX" {
             SecureIO.ensureDirectory(parent, mode: 0o700)
         }
-        SecureIO.writeAtomically(data, to: url, mode: 0o600)
+        return SecureIO.writeAtomically(data, to: url, mode: 0o600)
     }
 
     static func read() -> [CapRecord] {
@@ -144,14 +161,34 @@ func isSameProcess(_ pid: pid_t, path: String, startedAtSec: UInt64 = 0, started
     return true
 }
 
+/// Crash recovery for one record, shared by the guardian and startup
+/// `releaseOrphans`: SIGCONT a target only if this cap stopped it
+/// (`stoppedByUs`, or every target for a pre-1.2.10 record), it is still the
+/// same process, and the kernel says it is stopped right now. A process lldb or
+/// Ctrl-Z suspended is left exactly as it was.
+@discardableResult
+func resumeStrandedTargets(of record: CapRecord) -> Int {
+    let ours = record.stoppedByUs.map(Set.init)
+    var resumed = 0
+    for t in record.targets {
+        if let ours, !ours.contains(t.pid) { continue }
+        guard isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec),
+              processBSDInfo(of: t.pid)?.pbi_status == Sampler.stoppedStatus else { continue }
+        if kill(t.pid, SIGCONT) == 0 { resumed += 1 }
+    }
+    return resumed
+}
+
 // MARK: - emergency resume
 
-/// The last line of defence, and the reason a cap is safe to ship.
+/// The last line of defence inside the process.
 ///
-/// Backed by `ProcessXShims` (`CapEmergencyShim.c`): double-buffered C arrays
-/// published with C11 release/acquire atomics and a pure-C `sigaction` handler
-/// that only calls `kill(2)` and restores `errno`. Zero Swift runtime calls
-/// inside signal context.
+/// Backed by `ProcessXShims` (`CapEmergencyShim.c`): a 4-slot table with
+/// lock-free readers and serialized writers, published with seq_cst atomics,
+/// and a pure-C `sigaction` handler that only calls `kill(2)`, restores the
+/// previous disposition and re-raises. Zero Swift runtime calls inside signal
+/// context. The table holds only the pids a cap has *actually* SIGSTOPped right
+/// now, so a crash never resumes a process another tool suspended.
 enum CapEmergency {
     static func set(_ pids: [pid_t]) {
         pids.withUnsafeBufferPointer { buf in
@@ -163,21 +200,47 @@ enum CapEmergency {
         px_cap_emergency_resume_all()
     }
 
+    /// The published table, read with the signal handler's own reader protocol.
+    static func snapshot() -> [pid_t] {
+        var buf = [pid_t](repeating: 0, count: Int(PX_CAP_EMERGENCY_CAPACITY))
+        let n = buf.withUnsafeMutableBufferPointer { px_cap_emergency_snapshot($0.baseAddress, $0.count) }
+        return Array(buf.prefix(min(n, buf.count)))
+    }
+
     static func install() {
         px_cap_emergency_install()
     }
 }
-
 // MARK: - guardian
 
-/// `ProcessX --cap-guardian <parent-pid> <caps.json> [<start-sec> <start-usec>]`
+/// `processx-capguard --cap-guardian <parent-pid> <caps.json | @env> [<start-sec> <start-usec>]`
 /// — a second copy of this binary that does nothing but outlive a SIGKILL.
+///
+/// The shipped app runs it from `Contents/Helpers/processx-capguard`, so its
+/// kernel `p_comm` is `processx-capgua`, not `ProcessX`: `killall -9 ProcessX`
+/// and `pkill -9 ProcessX` match `p_comm` and leave it alone. The list path
+/// travels in the environment (`@env`) rather than argv, so even `pkill -f
+/// ProcessX` — which matches the argument string — does not see the
+/// `…/Application Support/ProcessX/caps.json` path and kill it too.
 enum CapGuardian {
     private static let zombieStatus: UInt32 = 5 // SZOMB from <sys/proc.h>
 
+    /// File name of the helper copy; its 16-byte `p_comm` is `processx-capgua`.
+    static let helperName = "processx-capguard"
+    /// argv placeholder meaning "read the list path from the environment".
+    static let listFromEnv = "@env"
+    static let listEnvKey = "PROCESSX_CAPS_LIST"
+
     static func run(parent: pid_t, listPath: String,
                     parentStartSec: UInt64 = 0, parentStartUsec: UInt64 = 0) -> Never {
-        CapPersistence.url = URL(fileURLWithPath: listPath)
+        let resolved = listPath == listFromEnv
+            ? (ProcessInfo.processInfo.environment[listEnvKey] ?? "")
+            : listPath
+        guard !resolved.isEmpty else {
+            FileHandle.standardError.write(Data("ProcessX cap guardian: no caps list path\n".utf8))
+            exit(2)
+        }
+        CapPersistence.url = URL(fileURLWithPath: resolved)
         _ = setsid()
 
         var waitedViaKqueue = false
@@ -249,13 +312,7 @@ enum CapGuardian {
                     continue
                 }
             }
-            for t in record.targets {
-                guard isSameProcess(t.pid, path: t.path,
-                                    startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) else {
-                    continue
-                }
-                if kill(t.pid, SIGCONT) == 0 { resumed += 1 }
-            }
+            resumed += resumeStrandedTargets(of: record)
         }
         if !hasForeignRecords {
             CapPersistence.clear()
@@ -283,9 +340,18 @@ private final class LiveCap {
     let at: Date
     /// Bumped to invalidate scheduled continuations when a cap is replaced.
     var gen: Int
-    /// PIDs that *we* actually sent SIGSTOP to, so we never SIGCONT a process
-    /// that was already stopped by another tool (e.g. a debugger).
+    /// PIDs that *we* SIGSTOPped in the current stop phase, so we never SIGCONT
+    /// a process that was already stopped by another tool (e.g. a debugger).
+    /// Exact at every instant; this is what the in-process emergency table holds.
     var stoppedByUs: Set<pid_t> = []
+    /// PIDs this cap duty-cycles (persisted as `CapRecord.stoppedByUs`): every
+    /// target except one found already suspended by another tool. Changes only
+    /// when membership changes, so it can be written to disk before the first
+    /// stop without writing on every edge.
+    var dutyPids: Set<pid_t> = []
+    /// Set once a recovery-record write failed for this cap, so the user hears
+    /// about it once rather than every period.
+    var reportedPersistFailure = false
     /// Active strict-leeway timer for this cap's current duty-cycle edge.
     var timer: DispatchSourceTimer?
 
@@ -301,7 +367,8 @@ private final class LiveCap {
                   achieved: achieved, paused: paused,
                   ownerPid: getpid(),
                   ownerStartSec: Self.selfInfo.map { UInt64($0.pbi_start_tvsec) },
-                  ownerStartUsec: Self.selfInfo.map { UInt64($0.pbi_start_tvusec) })
+                  ownerStartUsec: Self.selfInfo.map { UInt64($0.pbi_start_tvusec) },
+                  stoppedByUs: dutyPids.sorted())
     }
 }
 
@@ -331,9 +398,24 @@ final class Capper: @unchecked Sendable {
     private let queue = DispatchQueue(label: "processx.cap", qos: .userInitiated)
     private var caps: [String: LiveCap] = [:]      // queue-confined
     private var generation = 0
-    private var guardian: Process?
     /// Disables App Nap / TAL timer coalescing while at least one cap is active.
     private var latencyActivity: NSObjectProtocol?
+
+    // Guardian process state (queue-confined). The guardian is our own child,
+    // spawned with posix_spawn, so its pid cannot be recycled until we reap it.
+    private var guardianPid: pid_t = 0
+    private var guardianSpawnedAt: CFAbsoluteTime = 0
+    private var guardianFailures = 0
+    private var nextGuardianAttempt: CFAbsoluteTime = 0
+    private var guardianAttempts = 0
+
+    /// Called on the main queue when a cap is refused or degraded because its
+    /// recovery record could not be written.
+    var onPersistFailure: ((String) -> Void)?
+
+    /// Self-test hook: spawn this executable as the guardian instead of the
+    /// bundled helper. Production leaves it nil.
+    nonisolated(unsafe) static var guardianExecutableOverride: String?
 
     // MARK: reads
 
@@ -341,9 +423,17 @@ final class Capper: @unchecked Sendable {
         queue.sync { caps.values.map(\.record).sorted { $0.at > $1.at } }
     }
 
+    /// How many times a guardian spawn was attempted. Self-test only.
+    var guardianSpawnAttempts: Int { queue.sync { guardianAttempts } }
+
+    /// The current guardian's pid, 0 if none. Self-test only.
+    var currentGuardianPid: pid_t { queue.sync { guardianPid } }
+
     /// Reconcile in-memory caps with `caps.json` on disk.
     /// If an external tool (like agentic-sysadmin) cleared or modified a cap from disk,
     /// drop the in-memory cap so its duty-cycle loop immediately terminates and processes are resumed.
+    /// This also makes a lost or unwritable recovery record fail safe: a cap the
+    /// disk does not know about is released, never left holding processes.
     func reconcileWithDisk() {
         queue.async {
             let onDisk = CapPersistence.read()
@@ -371,10 +461,17 @@ final class Capper: @unchecked Sendable {
             self.generation += 1
             let c = LiveCap(key: key, name: name, percent: percent, targets: targets, gen: self.generation)
             self.caps[key] = c
-            self.beginLatencyActivityIfNeeded()
             // Order is load-bearing: the recovery record and the guardian must both
-            // exist before any process is suspended, not after.
-            self.persist()
+            // exist before any process is suspended, not after. A record that did
+            // not reach disk means no cap at all.
+            guard self.persist() else {
+                self.caps.removeValue(forKey: key)
+                self.persist()
+                Audit.log("CAP      key=\(key) name=\(name) REFUSED: recovery record not written to \(CapPersistence.url.path)")
+                self.reportPersistFailure("Can't cap \(name) — couldn't write the crash-recovery record, so nothing was suspended")
+                return
+            }
+            self.beginLatencyActivityIfNeeded()
             self.ensureGuardian()
             Audit.log("CAP      key=\(key) name=\(name) pct=\(Int(percent)) pids=\(targets.count)")
             self.step(key: key, gen: c.gen)
@@ -405,6 +502,7 @@ final class Capper: @unchecked Sendable {
                 }
                 c.stoppedByUs.removeAll()
                 c.running = true
+                self.publishEmergency()
             }
             // Either way the controller restarts from a clean slate: the CPU
             // measured across a pause boundary describes two different regimes.
@@ -454,6 +552,11 @@ final class Capper: @unchecked Sendable {
 
     // MARK: - internals (all queue-confined)
 
+    private func reportPersistFailure(_ message: String) {
+        guard let cb = onPersistFailure else { return }
+        DispatchQueue.main.async { cb(message) }
+    }
+
     private func clearLocked(_ key: String) {
         guard let c = caps.removeValue(forKey: key) else { return }
         c.gen = -1                                   // strands any pending continuation
@@ -482,20 +585,18 @@ final class Capper: @unchecked Sendable {
                isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) {
                 _ = kill(t.pid, SIGCONT)
             }
+            c.dutyPids.remove(t.pid)
         }
         let newTargets = fresh.filter { !existing.contains($0.pid) }
         c.targets = fresh
+        publishEmergency()
         if !newTargets.isEmpty {
-            // Persist recovery record and emergency table *before* sending SIGSTOP
-            // to any newly discovered helper.
+            // Persist the new target list before anything can stop a newly
+            // discovered helper; `stopTargets` additionally refuses to stop a pid
+            // whose membership in `stoppedByUs` did not reach disk.
             persist()
             if !c.running {
-                for t in newTargets {
-                    if isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec),
-                       processBSDInfo(of: t.pid)?.pbi_status != Sampler.stoppedStatus {
-                        if kill(t.pid, SIGSTOP) == 0 { c.stoppedByUs.insert(t.pid) }
-                    }
-                }
+                stopTargets(c, newTargets)
             }
             // A newly joined helper brings its lifetime CPU ticks; reset the baseline
             // so the next period does not mistake that jump for a 10000% CPU burst.
@@ -503,26 +604,68 @@ final class Capper: @unchecked Sendable {
         }
     }
 
-    private func persist() {
-        let records = caps.values.map(\.record)
-        CapPersistence.write(records)
-        CapEmergency.set(records.flatMap { $0.targets.map(\.pid) })
+    /// Write the recovery record and republish the emergency table.
+    /// Returns false when the record did not reach disk.
+    @discardableResult
+    private func persist() -> Bool {
+        let ok = CapPersistence.write(caps.values.map(\.record))
+        publishEmergency()
+        return ok
     }
 
-    private func suspend(_ c: LiveCap) {
-        guard c.running else { return }
-        for t in c.targets {
+    /// The in-process emergency table: exactly the pids currently SIGSTOPped by
+    /// us, plus `pending` — pids about to be stopped, published *before* the
+    /// signal so a crash between the two is still covered.
+    private func publishEmergency(pending: [pid_t] = []) {
+        var pids: [pid_t] = pending
+        for c in caps.values { pids.append(contentsOf: c.stoppedByUs) }
+        CapEmergency.set(pids)
+    }
+
+    /// SIGSTOP each candidate that is still the same process and was not already
+    /// suspended by someone else. A pid joins `dutyPids` — and so the on-disk
+    /// `stoppedByUs` the guardian reads — before its first SIGSTOP; if that write
+    /// fails, the pid is not stopped.
+    private func stopTargets(_ c: LiveCap, _ candidates: [CapTarget]) {
+        var toStop: [CapTarget] = []
+        var membershipChanged = false
+        for t in candidates {
             guard isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) else {
                 continue
             }
             if !c.stoppedByUs.contains(t.pid),
                processBSDInfo(of: t.pid)?.pbi_status == Sampler.stoppedStatus {
-                continue // already stopped by something else (e.g. lldb)
+                // Already stopped by something else (e.g. lldb): not ours to
+                // stop, and not ours to resume after a crash either.
+                if c.dutyPids.remove(t.pid) != nil { membershipChanged = true }
+                continue
             }
-            if kill(t.pid, SIGSTOP) == 0 {
-                c.stoppedByUs.insert(t.pid)
+            toStop.append(t)
+        }
+        let newcomers = toStop.filter { !c.dutyPids.contains($0.pid) }.map(\.pid)
+        if !newcomers.isEmpty { c.dutyPids.formUnion(newcomers); membershipChanged = true }
+        if membershipChanged, !persist() {
+            // The guardian could not find these after a SIGKILL: don't stop them.
+            c.dutyPids.subtract(newcomers)
+            let refused = Set(newcomers)
+            toStop.removeAll { refused.contains($0.pid) }
+            if !refused.isEmpty && !c.reportedPersistFailure {
+                c.reportedPersistFailure = true
+                Audit.log("CAP      key=\(c.key) recovery record write failed; \(refused.count) pid(s) left running")
+                reportPersistFailure("Cap on \(c.name) is not holding — couldn't write the crash-recovery record")
             }
         }
+        guard !toStop.isEmpty else { return }
+        publishEmergency(pending: toStop.map(\.pid))
+        for t in toStop where kill(t.pid, SIGSTOP) == 0 {
+            c.stoppedByUs.insert(t.pid)
+        }
+        publishEmergency()
+    }
+
+    private func suspend(_ c: LiveCap) {
+        guard c.running else { return }
+        stopTargets(c, c.targets)
         c.running = false
     }
 
@@ -535,18 +678,24 @@ final class Capper: @unchecked Sendable {
         }
         c.stoppedByUs.removeAll()
         c.running = true
+        publishEmergency()
     }
 
     /// One period: prune, measure, correct, then run-then-stop on a timer.
     private func step(key: String, gen: Int) {
         guard let c = caps[key], c.gen == gen else { return }
 
-        if guardian == nil || !(guardian?.isRunning ?? false) {
-            ensureGuardian()
-        }
+        ensureGuardian()
 
+        let before = c.targets.count
         c.targets.removeAll { t in
             !isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec)
+        }
+        if c.targets.count != before {
+            let live = Set(c.targets.map(\.pid))
+            c.stoppedByUs.formIntersection(live)
+            c.dutyPids.formIntersection(live)
+            publishEmergency()
         }
         guard !c.targets.isEmpty else {
             caps.removeValue(forKey: key)
@@ -649,40 +798,146 @@ final class Capper: @unchecked Sendable {
 
     // MARK: guardian lifecycle
 
+    /// Retry delay after the n-th consecutive guardian failure: 0.5 s, 1 s, 2 s …
+    /// capped at 60 s. `step` asks for a guardian every 200 ms; without this a
+    /// guardian that cannot start (or dies on launch) was respawned five times a
+    /// second per cap, with an audit line each time.
+    static func guardianBackoff(afterFailures n: Int) -> Double {
+        guard n > 0 else { return 0 }
+        return min(60, 0.5 * pow(2, Double(n - 1)))
+    }
+
+    /// The executable to run as the guardian, and whether it carries a name
+    /// distinct from `ProcessX` (the bundled helper, or a sibling copy in a dev
+    /// build). Falls back to our own binary — which still works, but shares
+    /// `ProcessX`'s name and so dies to `killall -9 ProcessX`.
+    static func guardianExecutable() -> (path: String, distinctName: Bool)? {
+        if let o = guardianExecutableOverride { return (o, Self.hasDistinctName(o)) }
+        let helper = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/\(CapGuardian.helperName)").path
+        if FileManager.default.isExecutableFile(atPath: helper) { return (helper, true) }
+        guard let me = Bundle.main.executableURL?.path ?? executablePath(of: getpid()) else { return nil }
+        let sibling = ((me as NSString).deletingLastPathComponent as NSString)
+            .appendingPathComponent(CapGuardian.helperName)
+        if FileManager.default.isExecutableFile(atPath: sibling) { return (sibling, true) }
+        return (me, false)
+    }
+
+    private static func hasDistinctName(_ path: String) -> Bool {
+        (path as NSString).lastPathComponent != "ProcessX"
+    }
+
+    /// True while our guardian child is alive. Reaps it if it has exited; an exit
+    /// we did not ask for counts as a failure and arms the backoff.
+    private func guardianAlive() -> Bool {
+        guard guardianPid > 0 else { return false }
+        var status: Int32 = 0
+        let r = waitpid(guardianPid, &status, WNOHANG)
+        if r == 0 { return true }
+        // Exited (reaped now) or already gone: either way it is not guarding.
+        Audit.log("CAPGUARD pid=\(guardianPid) exited unexpectedly (status \(status))")
+        guardianPid = 0
+        registerGuardianFailure()
+        return false
+    }
+
+    private func registerGuardianFailure() {
+        guardianFailures += 1
+        nextGuardianAttempt = CFAbsoluteTimeGetCurrent() + Self.guardianBackoff(afterFailures: guardianFailures)
+    }
+
     private func ensureGuardian() {
-        if let g = guardian, g.isRunning { return }
-        guard let exe = Bundle.main.executableURL ?? executablePath(of: getpid()).map(URL.init(fileURLWithPath:))
-        else { return }
-        let p = Process()
-        p.executableURL = exe
+        if guardianAlive() {
+            // A guardian that has stayed up for a while has earned a clean slate.
+            if guardianFailures > 0, CFAbsoluteTimeGetCurrent() - guardianSpawnedAt > 30 { guardianFailures = 0 }
+            return
+        }
+        guard CFAbsoluteTimeGetCurrent() >= nextGuardianAttempt else { return }
+        guardianAttempts += 1
+        guard let exe = Self.guardianExecutable() else {
+            registerGuardianFailure()
+            Audit.log("CAPGUARD failed to start: no executable")
+            return
+        }
         let selfInfo = processBSDInfo(of: getpid())
         let startSec = selfInfo.map { String($0.pbi_start_tvsec) } ?? "0"
         let startUsec = selfInfo.map { String($0.pbi_start_tvusec) } ?? "0"
-        p.arguments = ["--cap-guardian", String(getpid()), CapPersistence.url.path, startSec, startUsec]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        do {
-            try p.run()
-            guardian = p
-            Audit.log("CAPGUARD started pid=\(p.processIdentifier)")
-        } catch {
-            // Not fatal — CapEmergency still covers every catchable death — but the
-            // SIGKILL hole is open, so it belongs in the log.
-            Audit.log("CAPGUARD failed to start: \(error)")
+        let argv = [CapGuardian.helperName, "--cap-guardian", String(getpid()),
+                    CapGuardian.listFromEnv, startSec, startUsec]
+        var env = ProcessInfo.processInfo.environment
+        env[CapGuardian.listEnvKey] = CapPersistence.url.path
+        let envp = env.map { "\($0.key)=\($0.value)" }
+        switch Self.spawn(exe.path, argv: argv, env: envp) {
+        case .success(let pid):
+            guardianPid = pid
+            guardianSpawnedAt = CFAbsoluteTimeGetCurrent()
+            Audit.log("CAPGUARD started pid=\(pid) exe=\((exe.path as NSString).lastPathComponent)"
+                      + (exe.distinctName ? "" : " (shares ProcessX's name: no helper found)"))
+        case .failure(let err):
+            // Not fatal — CapEmergency still covers every catchable death, and
+            // startup releaseOrphans covers the rest — but the SIGKILL hole is
+            // open, so it belongs in the log.
+            registerGuardianFailure()
+            Audit.log("CAPGUARD failed to start: errno \(err.code) (retry in "
+                      + String(format: "%.1fs", Self.guardianBackoff(afterFailures: guardianFailures)) + ")")
         }
     }
 
+    /// posix_spawn with an explicit argv[0], stdio on /dev/null, and every other
+    /// descriptor closed in the child.
+    static func spawn(_ path: String, argv: [String], env: [String]) -> Result<pid_t, POSIXError> {
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        // The caller is a GCD worker thread, which runs with most signals
+        // blocked; the child inherits that mask across exec. Without resetting it
+        // the guardian ignores the SIGTERM `stopGuardian` sends and lives on.
+        var emptyMask = sigset_t()
+        sigemptyset(&emptyMask)
+        posix_spawnattr_setsigmask(&attr, &emptyMask)
+        var allSignals = sigset_t()
+        sigfillset(&allSignals)
+        posix_spawnattr_setsigdefault(&attr, &allSignals)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
+        var fa: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fa)
+        defer { posix_spawn_file_actions_destroy(&fa) }
+        posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0)
+        posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0)
+
+        let cArgv: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) } + [nil]
+        let cEnv: [UnsafeMutablePointer<CChar>?] = env.map { strdup($0) } + [nil]
+        defer {
+            cArgv.forEach { free($0) }
+            cEnv.forEach { free($0) }
+        }
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, path, &fa, &attr, cArgv, cEnv)
+        guard rc == 0 else { return .failure(POSIXError(POSIXErrorCode(rawValue: rc) ?? .EIO)) }
+        return .success(pid)
+    }
+
     private func stopGuardian() {
-        guard let g = guardian else { return }
-        guardian = nil
-        if g.isRunning { g.terminate() }
+        guard guardianPid > 0 else { return }
+        let pid = guardianPid
+        guardianPid = 0
+        guardianFailures = 0
+        nextGuardianAttempt = 0
+        // Still our unreaped child, so the pid cannot have been recycled.
+        _ = kill(pid, SIGTERM)
+        DispatchQueue.global(qos: .utility).async {
+            var status: Int32 = 0
+            _ = waitpid(pid, &status, 0)
+        }
         Audit.log("CAPGUARD stopped")
     }
 
     // MARK: startup recovery
 
-    /// Called once at launch: if a previous run died holding processes suspended
-    /// (and the guardian died with it), let them go. Caps are deliberately *not*
+    /// Layer 4, called once at launch: if a previous run died holding processes
+    /// suspended (and the guardian died with it — e.g. a name-based `killall -9`
+    /// that matched both, or a logout), let them go. Caps are deliberately *not*
     /// re-established — inheriting an invisible suspension across a crash is how
     /// you get an app that mysteriously stutters.
     static func releaseOrphans() {
@@ -690,11 +945,7 @@ final class Capper: @unchecked Sendable {
         guard !stale.isEmpty else { return }
         var resumed = 0
         for record in stale {
-            for t in record.targets where isSameProcess(t.pid, path: t.path,
-                                                       startedAtSec: t.startedAtSec,
-                                                       startedAtUsec: t.startedAtUsec) {
-                if kill(t.pid, SIGCONT) == 0 { resumed += 1 }
-            }
+            resumed += resumeStrandedTargets(of: record)
         }
         CapPersistence.clear()
         Audit.log("CAPRESUME startup released \(resumed) process(es) left by a previous run")

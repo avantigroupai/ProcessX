@@ -22,6 +22,12 @@ struct ProcessXApp: App {
         // Headless verification paths; never reached in normal use.
         // @StateObject is lazy, so no Monitor/timer is created here.
         let args = CommandLine.arguments
+        // Self-test child: crash on purpose with a stopped target published, so
+        // the parent can check the emergency handler resumed it.
+        if let i = args.firstIndex(of: "--cap-crash-test"), i + 2 < args.count,
+           let target = pid_t(args[i + 2]) {
+            CapCrashTest.run(kind: args[i + 1], target: target)
+        }
         // The cap guardian: a second copy of this binary whose only job is to
         // outlive us and SIGCONT anything we left suspended. It must exit here,
         // before any NSApplication exists — it is not a second UI.
