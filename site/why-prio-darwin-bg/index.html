@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Why PRIO_DARWIN_BG Beats renice on macOS — ProcessX Systems Deep-Dive</title>
+<meta name="description" content="Why running parallel Claude, Codex, Cargo, and Playwright jobs melts MacBooks, why renice is a one-way unprivileged trap on macOS, and how PRIO_DARWIN_BG + Swap-vs-APFS headroom diagnostics fix it without sudo.">
+<link rel="canonical" href="https://avantigroupai.github.io/processx-web/why-prio-darwin-bg/">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="ProcessX">
+<meta property="og:title" content="Why PRIO_DARWIN_BG Beats renice on macOS — ProcessX Systems Deep-Dive">
+<meta property="og:description" content="Parallel AI agents + Cargo/Playwright builds turn MacBooks into jet engines and thrash Swap. Here is why renice is a one-way trap and PRIO_DARWIN_BG is symmetric and reversible without sudo.">
+<meta property="og:url" content="https://avantigroupai.github.io/processx-web/why-prio-darwin-bg/">
+<meta property="og:image" content="https://avantigroupai.github.io/processx-web/img/processx-1.2.6.jpg">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%233987e5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 12h-4l-3 8L9 4l-3 8H2'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #ffffff;
+    --bg-soft: #f5f7fa;
+    --bg-code: #0f141b;
+    --ink: #0f1419;
+    --ink-2: #4b5563;
+    --ink-3: #6b7280;
+    --line: rgba(15, 20, 25, 0.1);
+    --accent: #3987e5;
+    --accent-soft: rgba(57, 135, 229, 0.1);
+    --green: #16a34a;
+    --red: #dc2626;
+    --radius: 16px;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b0d11;
+      --bg-soft: #131720;
+      --bg-code: #080a0d;
+      --ink: #f3f5f8;
+      --ink-2: #9ca3af;
+      --ink-3: #6b7280;
+      --line: rgba(255, 255, 255, 0.1);
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.68;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; font-weight: 500; }
+  a:hover { opacity: 0.85; }
+  .wrap { width: 100%; max-width: 100%; padding: 0 clamp(18px, 4vw, 64px); margin: 0 auto; }
+  .prose { max-width: 820px; margin: 0 auto; }
+  nav {
+    position: sticky; top: 0; z-index: 20;
+    backdrop-filter: saturate(180%) blur(18px);
+    background: color-mix(in srgb, var(--bg) 82%, transparent);
+    border-bottom: 1px solid var(--line);
+  }
+  .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 60px; }
+  .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 650; color: var(--ink); font-size: 16px; }
+  .nav-links { display: flex; align-items: center; gap: 20px; font-size: 14px; }
+  .nav-links a { color: var(--ink-2); }
+  .btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 9px 16px; border-radius: 999px; font-size: 14px; font-weight: 600;
+    background: var(--accent); color: #fff;
+  }
+  header { padding: 64px 0 36px; border-bottom: 1px solid var(--line); }
+  .kicker {
+    display: inline-block; font-size: 12px; font-weight: 650; letter-spacing: 0.08em;
+    text-transform: uppercase; color: var(--accent); margin-bottom: 14px;
+  }
+  h1 { font-size: clamp(2rem, 4vw, 3rem); line-height: 1.12; letter-spacing: -0.03em; margin-bottom: 18px; }
+  .lede { font-size: 1.15rem; color: var(--ink-2); margin-bottom: 24px; }
+  .codeblock {
+    font-family: var(--mono); font-size: 13.5px; line-height: 1.6;
+    background: var(--bg-code); color: #e5e7eb; padding: 16px 20px;
+    border-radius: 12px; border: 1px solid var(--line); overflow-x: auto;
+  }
+  .codeblock .c { color: #9ca3af; }
+  main { padding: 48px 0 80px; }
+  h2 { font-size: 1.55rem; letter-spacing: -0.02em; margin: 42px 0 14px; }
+  p { margin-bottom: 16px; color: var(--ink-2); font-size: 1.02rem; }
+  p strong { color: var(--ink); }
+  .mono { font-family: var(--mono); font-size: 0.9em; color: var(--ink); background: var(--bg-soft); padding: 2px 6px; border-radius: 6px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; margin: 24px 0; }
+  .card {
+    background: var(--bg-soft); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 22px;
+  }
+  .card h3 { font-size: 1.05rem; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+  .card.bad h3 { color: var(--red); }
+  .card.good h3 { color: var(--green); }
+  .video-wrap { margin: 28px 0; border-radius: var(--radius); overflow: hidden; border: 1px solid var(--line); background: #0d1117; }
+  .video-wrap video { width: 100%; height: auto; display: block; }
+  .cap { font-size: 13px; color: var(--ink-3); margin-top: 10px; }
+  ul { margin: 12px 0 20px 20px; color: var(--ink-2); }
+  li { margin-bottom: 8px; }
+  footer { border-top: 1px solid var(--line); padding: 32px 0; font-size: 13.5px; color: var(--ink-3); }
+</style>
+</head>
+<body>
+<nav>
+  <div class="wrap nav-inner">
+    <a class="brand" href="../">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 8L9 4l-3 8H2"/></svg>
+      ProcessX
+    </a>
+    <div class="nav-links">
+      <a href="../">Home</a>
+      <a href="../#features">Features</a>
+      <a href="https://github.com/avantigroupai/ProcessX">GitHub</a>
+      <a class="btn" href="../#get">Install v1.2.6</a>
+    </div>
+  </div>
+</nav>
+
+<header>
+  <div class="wrap">
+    <div class="prose">
+      <span class="kicker">Systems Deep-Dive · macOS Scheduling &amp; Swap Headroom</span>
+      <h1>Why <span class="mono">PRIO_DARWIN_BG</span> Beats <span class="mono">renice</span> — and Why Swap Thrashing Melts MacBooks</h1>
+      <p class="lede">Running parallel <strong>Claude Code</strong>, <strong>Codex</strong>, <strong>Cargo</strong>, and <strong>Playwright</strong> jobs turns Apple Silicon MacBooks into jet engines and trashes Swap the moment free APFS SSD headroom drops. Here is the kernel mechanism ProcessX uses to keep your foreground editor instant without killing background work.</p>
+      <div class="codeblock"><span class="c"># Install ProcessX v1.2.6 via Homebrew (macOS 26+, Apple Silicon &amp; Intel)</span>
+brew install --cask avantigroupai/tap/processx</div>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <div class="prose">
+      <div class="video-wrap">
+        <video autoplay loop muted playsinline preload="metadata" poster="../img/processx-1.2.6.jpg" width="1200" height="784">
+          <source src="../img/processx-demo.mp4" type="video/mp4">
+          <img src="../img/processx-demo.gif" width="960" height="627" alt="ProcessX 1.2.6 silent demo">
+        </video>
+      </div>
+      <p class="cap">14-second silent capture of ProcessX v1.2.6: Act 1 tames a 236% CPU worker with 1-click <span class="mono">PRIO_DARWIN_BG</span> Slow down; Act 2 opens Disk, Swap &amp; VM Diagnostics and build-guarded Emergency Cleanup.</p>
+
+      <h2>1. The modern Mac bottleneck: parallel agents + compiles + tight APFS</h2>
+      <p>A single AI coding session rarely saturates an M-series Mac. Running three parallel <strong>Claude Code</strong> or <strong>Codex</strong> workers alongside a <strong>Cargo</strong> incremental build and headless <strong>Playwright</strong> browsers does. Two things happen simultaneously:</p>
+      <ul>
+        <li><strong>Scheduler contention:</strong> Background workers and compiler threads compete directly with WindowServer, your editor, and your terminal for performance cores and I/O bandwidth.</li>
+        <li><strong>Swap-vs-APFS collapse:</strong> When compressed memory spills into encrypted swapfiles while free APFS SSD drops below ~25 GB (or &lt; 2× swap used), macOS loses SLC write-cache headroom and fragments APFS extents — turning every pageout into UI stutter.</li>
+      </ul>
+
+      <h2>2. Why <span class="mono">renice</span> is a one-way unprivileged trap on macOS</h2>
+      <p>The classic Unix instinct is <span class="mono">renice +20 -p &lt;pid&gt;</span>. On macOS, that is a trap for any non-root user:</p>
+
+      <div class="grid">
+        <div class="card bad">
+          <h3>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2.5 20h19L12 3z"/><path d="M12 9.5v5M12 17.2v.3"/></svg>
+            renice (One-Way Door)
+          </h3>
+          <p>An unprivileged user can raise a process's nice value from <span class="mono">0</span> to <span class="mono">20</span>, but <strong>can never lower it back without <span class="mono">sudo</span></strong>. It also only nudges CPU scheduling — leaving disk I/O and timer wakeups unconstrained.</p>
+        </div>
+        <div class="card good">
+          <h3>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2z"/></svg>
+            PRIO_DARWIN_BG (Symmetric &amp; Reversible)
+          </h3>
+          <p><span class="mono">setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)</span> (exposed in CLI as <span class="mono">taskpolicy -b</span>) is <strong>100% reversible by the same user without <span class="mono">sudo</span></strong>. It throttles CPU, disk I/O, and timer coalescing together while letting background agents finish when the foreground is idle.</p>
+        </div>
+      </div>
+
+      <div class="codeblock"><span class="c"># What ProcessX executes directly via Darwin setpriority() — no subprocesses, no sudo:</span>
+setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)   <span class="c">// Slow down (CPU + Disk I/O + Timers)</span>
+setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_NONE) <span class="c">// Restore (instant, unprivileged)</span></div>
+
+      <h2>3. Swap-vs-SSD Headroom &amp; Build-Guarded Emergency Cleanup (v1.2.6)</h2>
+      <p>Throttling CPU alone cannot fix a Mac whose swapfiles are fighting for the last 20 GB of APFS space. ProcessX v1.2.6 adds a dedicated <strong>Disk, Swap &amp; VM Diagnostics</strong> inspector and <strong>Emergency Disk Cleanup</strong>:</p>
+      <ul>
+        <li><strong>Live Swap Headroom telemetry:</strong> Tracks immediate APFS free space vs encrypted swap used and compressed memory, flagging tight SSD/SLC headroom before compiles stall.</li>
+        <li><strong>Build-guarded cache reclaim:</strong> Dry-run scans Cargo registry/git/idle incremental targets, npm/pnpm/Yarn/Bun caches, and Xcode <span class="mono">DerivedData</span> — automatically locking categories when an active Rust/Swift/Xcode build is detected, and <strong>never</strong> touching source repositories or AI session histories (<span class="mono">.claude</span>, <span class="mono">.codex</span>, <span class="mono">.grok</span>, <span class="mono">orca</span>).</li>
+        <li><strong>1-click ecosystem integrations:</strong> Jump straight to <a href="https://avantigroupai.github.io/diskx-web/">DiskX</a> (<a href="https://github.com/avantigroupai/DiskX">GitHub</a>) for APFS treemap &amp; snapshot inspection, or <a href="https://avantihtml.avantigroupai.workers.dev/reports/asys/">ASYS</a> (<a href="https://github.com/avantigroupai/asys-releases">GitHub</a>) for deeper system diagnostics.</li>
+      </ul>
+
+      <p style="margin-top:32px">
+        <a class="btn" href="https://github.com/avantigroupai/ProcessX">View ProcessX on GitHub</a>
+      </p>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="prose">
+      ProcessX · Free &amp; open source · <a href="../">Home</a> · <a href="https://github.com/avantigroupai/ProcessX">GitHub</a> · <a href="https://github.com/avantigroupai/homebrew-tap">Homebrew Tap</a>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+    <meta name="google-site-verification" content="h7DM2jnf4S--jdH-N4U9gADYaVc3JhXWxldLNLzMXKQ" />
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="google-site-verification" content="ZxfEBKQQGHOt082qMzRsSrquhq-oZxfZAoVl-87U9x0" />
@@ -423,12 +424,13 @@
     </a>
     <div class="nav-links">
       <a href="#agents">Agents</a>
+      <a href="why-prio-darwin-bg/">Why PRIO_DARWIN_BG</a>
       <a href="#features">Features</a>
       <a href="#safety">Safety</a>
       <a href="#alternatives">Alternatives</a>
       <a href="#faq">FAQ</a>
       <a href="contact/">Contact</a>
-      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.6/ProcessX-1.2.6-universal.dmg">Download</a>
+      <a class="btn btn-primary" href="#get">Install</a>
     </div>
   </div>
 </nav>
@@ -439,14 +441,17 @@
     <span class="eyebrow"><span class="dot"></span> ProcessX · macOS process explorer &amp; priority monitor · Swift menu bar</span>
     <h1>Claude Code, Cursor or Codex is using all your CPU. <span class="muted">Fix the session first.</span></h1>
     <p class="lede"><strong>ProcessX</strong> is a free, open-source <strong>macOS process explorer and priority monitor</strong>. Idle Claude Code at half a core has a file-and-hook cause; Cursor and Codex spinning their fans are separate bugs. Fix that first. If the work is real, the <strong>background band</strong> is what keeps the window you're typing in responsive.</p>
+    <div class="codeblock" style="margin:24px auto 0;max-width:620px;text-align:left;display:flex;align-items:center;justify-content:space-between;gap:12px">
+      <span><span class="c"># 1. Install via Homebrew (macOS 26+, Apple Silicon &amp; Intel)</span><br>brew install --cask avantigroupai/tap/processx</span>
+    </div>
     <div class="hero-cta">
       <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.6/ProcessX-1.2.6-universal.dmg">
         <svg class="icon" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M12 3v12m0 0l-4-4m4 4l4-4M5 21h14"/></svg>
-        Download 1.2.6
+        Download .dmg (v1.2.6)
       </a>
-      <a class="btn btn-ghost" href="#how">
+      <a class="btn btn-ghost" href="why-prio-darwin-bg/">
         <svg class="icon" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M9 18l6-6-6-6"/></svg>
-        How it works
+        Why PRIO_DARWIN_BG
       </a>
     </div>
     <div class="hero-note">
@@ -455,13 +460,13 @@
       <span><svg class="icon" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg> Every change is undoable</span>
     </div>
 
-    <!-- Real capture of ProcessX 1.2.6 (Liquid Glass, dark theme) on a live Mac -->
+    <!-- Real 14s silent demo of ProcessX 1.2.6: Act 1 PRIO_DARWIN_BG Slow down, Act 2 Disk/Swap Diagnostics & Emergency Cleanup -->
     <div class="shot">
-      <picture>
-        <source type="image/webp" srcset="img/processx-1.2.6-1x.webp 1274w, img/processx-1.2.6.webp 1274w" sizes="(min-width: 1180px) 1140px, 100vw">
-        <img class="window shot-img" src="img/processx-1.2.6.jpg" width="1274" height="964" fetchpriority="high" decoding="async" alt="ProcessX 1.2.6 macOS process explorer and priority monitor in Liquid Glass: CPU, GPU, Memory with Swap and Compressed subline, Disk with free/purgeable headroom and Clean Up badge, and Slowed down gauge cards above a table of running apps with CPU, memory, per-process GPU and priority columns and Cap, Slow down and Quit actions.">
-      </picture>
-      <p class="shot-cap">Live capture of ProcessX 1.2.6 (Liquid Glass) — CPU, GPU, Memory &amp; Swap, Disk headroom, and Slowed down.</p>
+      <video class="window shot-img" autoplay loop muted playsinline preload="metadata" poster="img/processx-1.2.6.jpg" width="1200" height="784" aria-label="14-second silent demo of ProcessX 1.2.6: throttling a runaway 236% CPU worker with 1-click PRIO_DARWIN_BG Slow down, then opening Disk, Swap and VM Diagnostics and Emergency Disk Cleanup.">
+        <source src="img/processx-demo.mp4" type="video/mp4">
+        <img class="window shot-img" src="img/processx-demo.gif" width="960" height="627" alt="ProcessX 1.2.6 silent demo">
+      </video>
+      <p class="shot-cap">14-second silent demo (ProcessX v1.2.6): 1-click <span class="mono">PRIO_DARWIN_BG</span> Slow down tames a runaway 236% CPU worker without killing it, then Disk &amp; Swap Diagnostics + build-guarded Emergency Cleanup reclaim gigabytes safely.</p>
     </div>
   </div>
 </header>
@@ -527,11 +532,14 @@
         <p style="margin-bottom:20px">One click drops the process into the macOS background band. It keeps running, keeps finishing your encode or your build — it just stops competing with the window you're looking at. Another click lifts it straight back out.</p>
         <div class="formula">slow down → <b>setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)</b><br>restore   → <b>… , PRIO_DARWIN_NONE)</b></div>
       </div>
+    <div class="card wide" style="margin-top:22px">
+      <div class="tag">Systems Deep-Dive · Show HN</div>
+      <h3><svg class="icon" viewBox="0 0 24 24"><path d="M4 17l6-6-6-6M12 19h8"/></svg> Why parallel AI + build workloads melt MacBooks — and why <span class="mono">PRIO_DARWIN_BG</span> + Swap headroom fix it</h3>
+      <p>Running parallel <strong>Claude</strong>, <strong>Codex</strong>, <strong>Cargo</strong>, and <strong>Playwright</strong> jobs turns MacBooks into jet engines and trashes Swap the moment free APFS SSD headroom drops. <span class="mono">renice</span> is a one-way unprivileged trap on macOS (you can raise a nice value without <span class="mono">sudo</span>, but can never lower it back without root), whereas <span class="mono">PRIO_DARWIN_BG</span> (<span class="mono">setpriority</span> / <span class="mono">taskpolicy -b</span>) is symmetric and 100% reversible without <span class="mono">sudo</span>, throttling CPU, disk I/O, and timer coalescing together while background agents keep making progress.</p>
+      <p style="margin-top:10px">In v1.2.6, ProcessX pairs that with live <strong>Swap-vs-APFS-headroom diagnostics</strong>, build-guarded <strong>Emergency Cleanup</strong> (reclaiming idle Cargo, Node, and Xcode DerivedData caches without ever touching source repos or AI session histories), and 1-click integrations with <a href="https://avantigroupai.github.io/diskx-web/">DiskX</a> (<a href="https://github.com/avantigroupai/DiskX">GitHub</a>) and <a href="https://avantihtml.avantigroupai.workers.dev/reports/asys/">ASYS</a> (<a href="https://github.com/avantigroupai/asys-releases">GitHub</a>). <a href="why-prio-darwin-bg/">Read the full systems essay →</a></p>
     </div>
   </div>
 </section>
-
-<!-- Features -->
 <section id="features">
   <div class="wrap">
     <div class="sec-head">
@@ -883,7 +891,11 @@ npm test         <span class="c"># 179 checks</span></div>
     </div>
 
     <div class="install">
-      <h3>Native menu-bar app</h3>
+      <h3>1. Homebrew (Recommended)</h3>
+      <p>Install the signed, notarized universal app via the official Avanti Group AI tap (macOS 26+, Apple Silicon and Intel):</p>
+      <div class="codeblock" style="margin-top:12px">brew install --cask avantigroupai/tap/processx</div>
+
+      <h3 style="margin-top:32px">2. Direct Notarized Disk Image (.dmg)</h3>
       <p><a href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.6/ProcessX-1.2.6-universal.dmg">Download the notarized disk image</a> — universal (Apple Silicon and Intel). Open it and drag ProcessX to the Applications folder beside it. The image is itself signed, notarized and stapled, and so is the app inside, so it opens with no Gatekeeper warning even on a first launch with no network. Requires macOS 26. <a href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.6/ProcessX-1.2.6-universal.zip">A zip is also available.</a></p>
       <p style="margin-top:16px">Or build it yourself with a Swift 6.2 toolchain — <span class="mono">bundle.sh</span> produces the same universal bundle, signed with whatever identity you have:</p>
       <div class="codeblock" style="margin-top:16px">git clone <span class="p">https://github.com/avantigroupai/ProcessX.git</span>
@@ -917,6 +929,7 @@ npm test         <span class="c"># 179-check QA harness</span></div>
       </div>
       <div class="foot-links">
         <a href="https://github.com/avantigroupai/ProcessX">GitHub</a>
+        <a href="why-prio-darwin-bg/">Why PRIO_DARWIN_BG</a>
         <a href="#agents">Agents</a>
         <a href="#features">Features</a>
         <a href="#safety">Safety</a>

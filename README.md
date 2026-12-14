@@ -1,11 +1,13 @@
 # ProcessX
 
-A macOS process & priority monitor with one-click reprioritization and a
-**QuickFast** button that makes an overloaded Mac responsive again.
+A macOS process & priority monitor with one-click reversible `PRIO_DARWIN_BG` throttling, Swap-vs-APFS headroom diagnostics, and build-guarded Emergency Cleanup.
 
-![ProcessX](https://img.shields.io/badge/macOS-taskpolicy-blue)
+![ProcessX](https://img.shields.io/badge/macOS-taskpolicy-blue) [![Homebrew](https://img.shields.io/badge/brew-avantigroupai%2Ftap%2Fprocessx-FBB040)](https://github.com/avantigroupai/homebrew-tap)
+
+![ProcessX v1.2.6 silent demo: 1-click PRIO_DARWIN_BG Slow down, Disk/Swap Diagnostics, and Emergency Disk Cleanup](assets/processx-demo.gif)
 
 **Website:** <https://avantigroupai.github.io/processx-web/> ·
+**Essay:** [Why `PRIO_DARWIN_BG` beats `renice`](https://avantigroupai.github.io/processx-web/why-prio-darwin-bg/) ·
 **Native menu-bar app:** [`swift/`](swift/) ·
 **QA log:** [`qa/ITERATIONS.md`](qa/ITERATIONS.md)
 
@@ -13,7 +15,28 @@ Two builds share one policy engine: a native Swift menu-bar app (zero
 subprocesses, reads the kernel directly) and the zero-dependency Node web app
 documented below.
 
-## Run it
+## Install
+
+### 1. Homebrew (Recommended)
+
+```sh
+brew install --cask avantigroupai/tap/processx
+```
+
+### 2. Direct Notarized `.dmg` (macOS 26+, Apple Silicon & Intel)
+
+Download [`ProcessX-1.2.6-universal.dmg`](https://github.com/avantigroupai/ProcessX/releases/download/v1.2.6/ProcessX-1.2.6-universal.dmg) from [GitHub Releases](https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.6) and drag `ProcessX.app` to `/Applications`.
+
+## Why `PRIO_DARWIN_BG` + Swap-vs-SSD Diagnostics
+
+Running parallel **Claude Code**, **Codex**, **Cargo**, and **Playwright** jobs turns modern MacBooks into jet engines — and when free APFS SSD headroom drops, macOS swapfile expansion trashes SLC write cache and stalls the foreground UI.
+
+- **Why `renice` is a one-way trap on macOS:** An unprivileged user can raise a process's `nice` value without `sudo`, but **can never lower it back** without root. Slow down a build or browser tab with `renice` and you're locked out of undoing it.
+- **Why `PRIO_DARWIN_BG` is symmetric and reversible:** `setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)` (the kernel mechanism behind `taskpolicy -b`) is **100% reversible by the same unprivileged user without `sudo`**. It throttles **CPU scheduling, disk I/O, and timer coalescing** together — so background AI agents and builds keep making steady progress whenever the foreground is idle, without starving your editor or terminal.
+- **Swap-vs-APFS Headroom & Emergency Cleanup (`v1.2.6`):** ProcessX pairs priority control with live Swap-vs-SSD headroom diagnostics and a **build-guarded Emergency Cleanup** sheet that safely reclaims gigabytes of idle Cargo, npm/pnpm/Yarn/Bun, and Xcode `DerivedData` caches while **never touching source repos or AI session histories** (`.claude`, `.codex`, `.grok`, `orca`).
+- **Ecosystem integrations:** Launch **[DiskX](https://avantigroupai.github.io/diskx-web/)** ([GitHub](https://github.com/avantigroupai/DiskX)) for deep APFS/snapshot treemaps or **[ASYS](https://avantihtml.avantigroupai.workers.dev/reports/asys/)** ([GitHub](https://github.com/avantigroupai/asys-releases)) for full system diagnostics directly from the Disk & Swap inspector.
+
+## Run the local web app from source
 
 ```sh
 node server.js          # -> http://localhost:4747
