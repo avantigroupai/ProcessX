@@ -154,6 +154,42 @@ struct MenuContent: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
+            HStack(spacing: ms(6)) {
+                Button {
+                    monitor.showDiskCleanupSheet = true
+                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+                } label: {
+                    Label("Emergency Cleanup", systemImage: "externaldrive.badge.minus")
+                        .font(.system(size: ms(9), weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(diag.diskHealth == .critical ? .red : (diag.diskHealth == .tight ? .orange : .accentColor))
+                .controlSize(.small)
+
+                Button {
+                    SystemIntegrations.openDiskX()
+                } label: {
+                    Label(SystemIntegrations.diskXAppURL != nil ? "Open DiskX" : "Get DiskX",
+                          systemImage: "externaldrive.connected.to.line.below")
+                        .font(.system(size: ms(9), weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    SystemIntegrations.openASYS()
+                } label: {
+                    Label("Open ASYS", systemImage: "shield.lefthalf.filled")
+                        .font(.system(size: ms(9), weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(SystemIntegrations.asysAppURL == nil)
+
+                Spacer()
+            }
+            .padding(.top, ms(2))
         }
         .padding(.horizontal, ms(12)).padding(.vertical, ms(6))
         .background(Color.primary.opacity(0.03))

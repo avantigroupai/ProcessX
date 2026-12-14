@@ -70,6 +70,9 @@ struct MainWindow: View {
         .tint(theme.accent)
         .preferredColorScheme(theme.forcedScheme)
         .frame(minWidth: 1140, minHeight: 660)
+        .sheet(isPresented: $monitor.showDiskCleanupSheet) {
+            EmergencyCleanupSheet(monitor: monitor, theme: theme)
+        }
     }
 
     // MARK: header
@@ -184,12 +187,23 @@ struct MainWindow: View {
                       alert: monitor.disk.health != .healthy || monitor.swapDiskDiagnosis.isHeadroomTight,
                       history: [],
                       subline: diskSubline,
+                      urgentActionLabel: monitor.disk.health != .healthy ? "Clean Up" : nil,
+                      urgentActionColor: monitor.disk.health == .critical ? .red : .orange,
+                      urgentAction: { monitor.showDiskCleanupSheet = true },
                       action: { showDiskSwapInspector.toggle() }, isActive: showDiskSwapInspector)
                 .popover(isPresented: $showDiskSwapInspector, arrowEdge: .bottom) {
-                    SwapDiskInspector(monitor: monitor, theme: theme) {
-                        monitor.setSort(.memory)
-                        showDiskSwapInspector = false
-                    }
+                    SwapDiskInspector(
+                        monitor: monitor,
+                        theme: theme,
+                        onSortByMemory: {
+                            monitor.setSort(.memory)
+                            showDiskSwapInspector = false
+                        },
+                        onOpenCleanup: {
+                            showDiskSwapInspector = false
+                            monitor.showDiskCleanupSheet = true
+                        }
+                    )
                 }
             CountCard(theme: theme, icon: "tortoise", label: "Slowed down",
                       count: monitor.throttled.count,
@@ -508,6 +522,9 @@ private struct GaugeCard: View {
     var history: [Double]
     var subline: String? = nil
     var infoAction: (() -> Void)? = nil
+    var urgentActionLabel: String? = nil
+    var urgentActionColor: Color = .orange
+    var urgentAction: (() -> Void)? = nil
     /// Clicking the card drives the table below (sort by this column). nil
     /// leaves the card inert — plain display, no button chrome.
     var action: (() -> Void)?
@@ -552,6 +569,18 @@ private struct GaugeCard: View {
                     }
                     .buttonStyle(.plain)
                     .help("Inspect Disk, Swap & VM Pressure diagnostics")
+                }
+                if let urgentActionLabel, let urgentAction {
+                    Button(action: urgentAction) {
+                        Text(urgentActionLabel)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(urgentActionColor, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open Emergency Disk Cleanup")
                 }
                 if alert { glyph("exclamationmark.triangle.fill", UI.caption).foregroundStyle(.orange) }
             }
@@ -1624,10 +1653,17 @@ private struct SwapDiskInspector: View {
     @ObservedObject var monitor: Monitor
     var theme: AppTheme
     var onSortByMemory: () -> Void
+    var onOpenCleanup: () -> Void
+
+    @State private var isScanningAsys = false
+    @State private var asysOutput: SystemIntegrations.AsysScanOutput?
 
     private var mem: MemoryStats { monitor.memory }
     private var disk: DiskStats { monitor.disk }
     private var diag: SwapDiskDiagnosis { monitor.swapDiskDiagnosis }
+    private var hasDiskX: Bool { SystemIntegrations.diskXAppURL != nil }
+    private var hasAsysApp: Bool { SystemIntegrations.asysAppURL != nil }
+    private var hasAsysCLI: Bool { SystemIntegrations.findAsysCLI() != nil }
 
     private var healthTone: Tone {
         switch diag.diskHealth {
@@ -1663,6 +1699,20 @@ private struct SwapDiskInspector: View {
             .padding(11)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+
+            HStack(spacing: 8) {
+                Button {
+                    onOpenCleanup()
+                } label: {
+                    Label("Emergency Cleanup…", systemImage: "externaldrive.badge.minus")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(diag.diskHealth == .critical ? .red : (diag.diskHealth == .tight ? .orange : theme.accent))
+                .controlSize(.regular)
+                .help("Scan & safely reclaim developer/package caches with dry-run preview")
+            }
 
             Divider()
 
@@ -1728,9 +1778,104 @@ private struct SwapDiskInspector: View {
                     }
                 }
             }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("DISK & SYSADMIN INTEGRATIONS")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+
+                HStack(spacing: 8) {
+                    Button {
+                        SystemIntegrations.openDiskX()
+                    } label: {
+                        Label(hasDiskX ? "Open DiskX" : "Get DiskX", systemImage: "externaldrive.connected.to.line.below")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(hasDiskX
+                          ? "Open DiskX to inspect large directories & disk maps"
+                          : "DiskX not found — opens https://avantigroup.ai")
+
+                    Button {
+                        SystemIntegrations.openASYS()
+                    } label: {
+                        Label("Open ASYS", systemImage: "shield.lefthalf.filled")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!hasAsysApp)
+                    .help(hasAsysApp
+                          ? "Open AgenticSysadmin (ASYS)"
+                          : "AgenticSysadmin.app not installed on this Mac")
+
+                    if hasAsysCLI {
+                        Button {
+                            guard !isScanningAsys else { return }
+                            isScanningAsys = true
+                            Task {
+                                let result = await SystemIntegrations.runAsysDevScan()
+                                await MainActor.run {
+                                    self.asysOutput = result
+                                    self.isScanningAsys = false
+                                }
+                            }
+                        } label: {
+                            if isScanningAsys {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Label("Scan with ASYS", systemImage: "sparkle.magnifyingglass")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isScanningAsys)
+                        .help("Run read-only `asys dev-scan` to surface bloat & reclaimable folders")
+                    }
+                }
+
+                if let out = asysOutput {
+                    if let err = out.errorMessage {
+                        Text(err)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    } else if out.findings.isEmpty {
+                        Text("ASYS dev-scan: no large reclaimable dev bloat found.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(out.findings.prefix(5)) { f in
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(f.path)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Text("\(f.owner) · \(f.title)")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Text(SystemStats.formatSize(f.reclaimableBytes))
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(theme.accent)
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
         }
         .padding(16)
-        .frame(width: 410)
+        .frame(width: 430)
     }
 
     private func metricRow(_ label: String, _ value: String) -> some View {

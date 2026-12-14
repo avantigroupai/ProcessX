@@ -1171,6 +1171,126 @@ enum SelfTest {
         check("healthy disk + no swap classifies none",
               cleanDiag.swapActivity == .none && !cleanDiag.isHeadroomTight)
 
+        print("\n[emergency disk cleanup] target catalog, hard-denylist & active build guards")
+        let fakeHome = "/Users/selftest"
+        let allowedPaths = [
+            "\(fakeHome)/.cargo/registry/cache",
+            "\(fakeHome)/.npm/_cacache",
+            "\(fakeHome)/Library/Caches/pnpm",
+            "\(fakeHome)/Library/Developer/Xcode/DerivedData",
+            "\(fakeHome)/Library/Caches/Homebrew",
+        ]
+        for p in allowedPaths {
+            check("allows cache path: \((p as NSString).lastPathComponent)",
+                  DiskCleanupEngine.isPathAllowed(p, home: fakeHome))
+        }
+
+        let deniedPaths = [
+            "\(fakeHome)/.claude",
+            "\(fakeHome)/.claude/projects/session.jsonl",
+            "\(fakeHome)/.codex/sessions",
+            "\(fakeHome)/.grok/history",
+            "\(fakeHome)/Library/Application Support/orca/chat-scratch",
+            "\(fakeHome)/Documents/report.pdf",
+            "\(fakeHome)/Desktop",
+            "\(fakeHome)/.ssh/id_ed25519",
+            "\(fakeHome)/Library/Keychains/login.keychain-db",
+            "\(fakeHome)/Projects/ProcessX/node_modules",
+            "\(fakeHome)/.cache/.env",
+            "\(fakeHome)/.cache/.env.local",
+            "\(fakeHome)/Library/Caches/foo/.git/config",
+            "\(fakeHome)",
+            "/System",
+        ]
+        for p in deniedPaths {
+            check("denies protected path: \(p)", !DiskCleanupEngine.isPathAllowed(p, home: fakeHome))
+        }
+
+        let idleBuilds = DiskCleanupEngine.detectActiveBuilds(runningProcessNames: ["Safari", "WindowServer"])
+        check("idle builds: neither rust nor xcode active", !idleBuilds.rustActive && !idleBuilds.xcodeActive)
+        let idleCargoTargets = DiskCleanupEngine.targetPaths(for: .cargoCaches, home: fakeHome, activeBuilds: idleBuilds)
+        check("idle cargo includes incremental target",
+              idleCargoTargets.contains(where: { $0.isIncrementalRust }))
+
+        let rustBuilds = DiskCleanupEngine.detectActiveBuilds(runningProcessNames: ["rustc", "cargo"])
+        check("active rust build detected", rustBuilds.rustActive && !rustBuilds.xcodeActive)
+        let activeCargoTargets = DiskCleanupEngine.targetPaths(for: .cargoCaches, home: fakeHome, activeBuilds: rustBuilds)
+        check("active rust excludes incremental target",
+              !activeCargoTargets.contains(where: { $0.isIncrementalRust }) && activeCargoTargets.count == 2)
+
+        let xcodeBuilds = DiskCleanupEngine.detectActiveBuilds(runningProcessNames: ["xcodebuild", "swiftc"])
+        check("active xcode build detected", xcodeBuilds.xcodeActive && !xcodeBuilds.rustActive)
+
+        check("byte tally formats GB cleanly", DiskCleanupEngine.formatByteTally(2 * gb) == "2.00 GB")
+        check("homebrew & docker categories default opt-in",
+              DiskCleanupEngine.Category.homebrewDevCaches.isOptInByDefault
+              && DiskCleanupEngine.Category.dockerPrune.isOptInByDefault
+              && !DiskCleanupEngine.Category.cargoCaches.isOptInByDefault)
+
+        print("\n[integrations] DiskX & ASYS resolution + dev-scan JSON parser")
+        let sampleAsysJSON = """
+        {
+          "elapsed_secs": 1.42,
+          "findings": [
+            {
+              "bytes": 871784448,
+              "complete": true,
+              "detector": "package-caches",
+              "owner": "npm",
+              "path": "~/.npm/_cacache",
+              "reclaimable_bytes": 871784448,
+              "suggestion": "npm cache clean --force",
+              "title": "npm cache"
+            },
+            {
+              "bytes": 2147483648,
+              "complete": true,
+              "detector": "xcode",
+              "owner": "Xcode",
+              "path": "~/Library/Developer/Xcode/DerivedData",
+              "reclaimable_bytes": 2147483648,
+              "suggestion": "Remove DerivedData",
+              "title": "Xcode DerivedData"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let parsedAsys = SystemIntegrations.parseAsysDevScanJSON(sampleAsysJSON)
+        check("parses asys dev-scan JSON sorted by reclaimable descending",
+              parsedAsys?.findings.count == 2
+              && parsedAsys?.findings.first?.owner == "Xcode"
+              && parsedAsys?.findings.first?.reclaimableBytes == 2_147_483_648)
+        check("malformed asys JSON returns nil", SystemIntegrations.parseAsysDevScanJSON(Data("not json".utf8)) == nil)
+
+        let missingCLI = SystemIntegrations.findAsysCLI(home: "/nonexistent", pathEnv: "/nonexistent/bin", isExecutable: { _ in false })
+        check("missing asys CLI returns nil gracefully", missingCLI == nil)
+        let hitCLI = SystemIntegrations.findAsysCLI(home: "/Users/test", pathEnv: "", isExecutable: { $0 == "/Users/test/.local/bin/asys" })
+        check("finds asys CLI in ~/.local/bin", hitCLI == "/Users/test/.local/bin/asys")
+
+        let diskXViaWorkspace = SystemIntegrations.resolveAppURL(
+            bundleID: SystemIntegrations.diskXBundleID,
+            fallbackPath: "/Applications/DiskX.app",
+            workspaceLookup: { _ in URL(fileURLWithPath: "/Applications/Custom/DiskX.app") },
+            fileExists: { $0 == "/Applications/Custom/DiskX.app" }
+        )
+        check("resolves DiskX via workspace bundle ID", diskXViaWorkspace?.path == "/Applications/Custom/DiskX.app")
+
+        let asysViaFallback = SystemIntegrations.resolveAppURL(
+            bundleID: SystemIntegrations.asysBundleID,
+            fallbackPath: "/Applications/AgenticSysadmin.app",
+            workspaceLookup: { _ in nil },
+            fileExists: { $0 == "/Applications/AgenticSysadmin.app" }
+        )
+        check("resolves AgenticSysadmin via fallback path", asysViaFallback?.path == "/Applications/AgenticSysadmin.app")
+
+        let missingApp = SystemIntegrations.resolveAppURL(
+            bundleID: "dev.honato.missing",
+            fallbackPath: "/Applications/Missing.app",
+            workspaceLookup: { _ in nil },
+            fileExists: { _ in false }
+        )
+        check("missing app resolves to nil", missingApp == nil)
+
         print("\n\(failures == 0 ? "ALL PASS" : "\(failures) FAILURE(S)")")
         exit(failures == 0 ? 0 : 1)
     }
