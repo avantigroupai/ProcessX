@@ -12,10 +12,10 @@ import Foundation
 enum Audit {
     private static let maxBytes: UInt64 = 5 * 1024 * 1024
 
-    private static let url: URL = {
+    nonisolated(unsafe) static var logURL: URL = {
         let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Logs/ProcessX", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        SecureIO.ensureDirectory(dir, mode: 0o700)
         return dir.appendingPathComponent("audit.log")
     }()
 
@@ -40,26 +40,59 @@ enum Audit {
         let line = "\(fmt.string(from: Date())) pid=\(getpid()) \(message) via \(caller)\n"
         queue.async {
             rotateIfNeeded()
-            if let h = try? FileHandle(forWritingTo: url) {
-                defer { try? h.close() }
-                _ = try? h.seekToEnd()
-                try? h.write(contentsOf: Data(line.utf8))
-            } else {
-                try? Data(line.utf8).write(to: url)
-            }
+            _ = appendNoFollow(line)
         }
+    }
+
+    /// Block until queued audit writes have finished. Used by `--selftest`.
+    static func flush() {
+        queue.sync {}
+    }
+
+    /// Append with `O_NOFOLLOW | O_APPEND`. A symlink at the log path is rejected.
+    @discardableResult
+    static func appendNoFollow(_ line: String) -> Bool {
+        let path = logURL.path
+        let parent = logURL.deletingLastPathComponent()
+        if parent.lastPathComponent == "ProcessX" {
+            SecureIO.ensureDirectory(parent, mode: 0o700)
+        }
+        let fd = SecureIO.openAppendNoFollow(path, mode: 0o600)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        let bytes = Array(line.utf8)
+        var off = 0
+        while off < bytes.count {
+            let n = bytes.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.write(fd, base.advanced(by: off), bytes.count - off)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            off += n
+        }
+        return true
     }
 
     /// Keep the log bounded: archive to audit.log.1 and start fresh.
     private static func rotateIfNeeded() {
-        let fm = FileManager.default
-        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? UInt64,
-              size >= maxBytes else { return }
-        let backup = url.deletingLastPathComponent().appendingPathComponent("audit.log.1")
-        try? fm.removeItem(at: backup)
-        try? fm.moveItem(at: url, to: backup)
+        let path = logURL.path
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= off_t(maxBytes) else { return }
+        let backup = logURL.deletingLastPathComponent().appendingPathComponent("audit.log.1")
+        var bst = stat()
+        if lstat(backup.path, &bst) == 0, (bst.st_mode & S_IFMT) != S_IFLNK {
+            backup.path.withCString { _ = unlink($0) }
+        }
+        _ = path.withCString { src in
+            backup.path.withCString { dst in
+                rename(src, dst)
+            }
+        }
     }
 
-    static var path: String { url.path }
+    static var path: String { logURL.path }
 }

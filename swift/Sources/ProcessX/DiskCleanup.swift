@@ -160,16 +160,36 @@ enum DiskCleanupEngine {
         "/private",
     ]
 
+    /// Home dot-directories that are real cache trees. Every other home dotfile
+    /// (`~/.zshrc`, `~/.gitconfig`, `~/.npmrc`, `~/.cursor`, `~/.orca`, …) is denied.
+    private static let cacheDotDirectories: Set<String> = [".cargo", ".npm", ".cache"]
+
+    /// Whole trees under Application Support, matched as a path prefix.
+    private static let protectedAppSupportNames: Set<String> = ["claude", "cursor", "codex"]
+
+    /// Fixed trusted prefixes for helper binaries. Never `PATH` or `~/.local/bin`.
+    static let trustedBinaryRoots: [String] = ["/opt/homebrew/bin", "/usr/local/bin"]
+
+    /// Runs after the cleanup root fd is pinned and before any unlink.
+    /// Production leaves this nil. The self-test uses it to swap the path for a symlink.
+    nonisolated(unsafe) static var removeContentsTestHook: (() -> Void)?
+
     /// Strict path safety guard. Any path matching AI agent state, repositories,
     /// user documents/desktop, credentials, or system roots is unconditionally rejected.
-    static func isPathAllowed(_ rawPath: String, home: String = NSHomeDirectory()) -> Bool {
+    ///
+    /// `followSymlinks` is false for the fd walk: the names were reached with
+    /// `O_NOFOLLOW`, so the denylist must see those names rather than a path
+    /// that was swapped for a symlink after the directory fd was opened.
+    static func isPathAllowed(_ rawPath: String, home: String = NSHomeDirectory(), followSymlinks: Bool = true) -> Bool {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
-        let expandedHome = (home as NSString).standardizingPath
-        let expandedPath = (trimmed as NSString).standardizingPath
-        let resolvedHome = URL(fileURLWithPath: expandedHome).resolvingSymlinksInPath().path
-        let resolvedPath = URL(fileURLWithPath: expandedPath).resolvingSymlinksInPath().path
+        let resolvedHome = followSymlinks
+            ? URL(fileURLWithPath: (home as NSString).standardizingPath).resolvingSymlinksInPath().path
+            : lexicalPath(home)
+        let resolvedPath = followSymlinks
+            ? URL(fileURLWithPath: (trimmed as NSString).standardizingPath).resolvingSymlinksInPath().path
+            : lexicalPath(trimmed)
 
         let lowerResolved = resolvedPath.lowercased()
         let lowerHome = resolvedHome.lowercased()
@@ -214,7 +234,44 @@ enum DiskCleanupEngine {
             return false
         }
 
+        // Non-cache home dotfiles, including `~/.cursor` and `~/.orca`.
+        if components[0].hasPrefix(".") {
+            let top = components[0].lowercased()
+            if !cacheDotDirectories.contains(top) {
+                return false
+            }
+        }
+
+        // `~/Library/Application Support/{Claude,Cursor,Codex}` and everything under them.
+        if components.count >= 3,
+           components[0].lowercased() == "library",
+           components[1].lowercased() == "application support",
+           protectedAppSupportNames.contains(components[2].lowercased()) {
+            return false
+        }
+
         return true
+    }
+
+    /// Collapse `.` and `..` without looking at the filesystem, so a symlink
+    /// swapped onto a path component cannot change the denylist decision.
+    private static func lexicalPath(_ raw: String) -> String {
+        let expanded = (raw as NSString).expandingTildeInPath
+        var out: [String] = []
+        for part in (expanded as NSString).pathComponents {
+            if part == "." || part.isEmpty { continue }
+            if part == ".." {
+                if let last = out.last, last != "/" { out.removeLast() }
+                continue
+            }
+            out.append(part)
+        }
+        if out.isEmpty { return "/" }
+        if out.count == 1 && out[0] == "/" { return "/" }
+        if out.first == "/" {
+            return "/" + out.dropFirst().joined(separator: "/")
+        }
+        return NSString.path(withComponents: out)
     }
 
     // MARK: - Active Build Guard
@@ -431,12 +488,14 @@ enum DiskCleanupEngine {
                 if item.category == .nodeJsCaches && item.pnpmStoreExists,
                    let pnpm = findExecutable(named: "pnpm") {
                     let pnpmStorePath = URL(fileURLWithPath: home).appendingPathComponent("Library/pnpm/store").path
-                    if !isSymlink(pnpmStorePath) && isPathAllowed(pnpmStorePath, home: home) {
+                    if !isSymlink(pnpmStorePath) && isPathAllowed(pnpmStorePath, home: home),
+                       let work = makePrivateWorkDirectory() {
+                        defer { try? FileManager.default.removeItem(at: work) }
                         _ = runCommand(
                             pnpm,
                             args: ["--store-dir", pnpmStorePath, "store", "prune"],
                             timeout: 25,
-                            currentDirectoryURL: URL(fileURLWithPath: NSTemporaryDirectory())
+                            currentDirectoryURL: work
                         )
                     }
                 }
@@ -494,59 +553,127 @@ enum DiskCleanupEngine {
         return (bytes, files)
     }
 
-    private static func removeContentsSafely(atPath dirPath: String, home: String) -> (bytes: UInt64, files: Int, errors: [String]) {
+    /// Delete the children of `dirPath` using only the directory fd from
+    /// `open(..., O_DIRECTORY | O_NOFOLLOW)`. Listing goes through `fdopendir`
+    /// on a dup of that fd. Descendants are opened with `openat(..., O_NOFOLLOW)`
+    /// and removed with `unlinkat`. A symlink swapped onto `dirPath` after the
+    /// open cannot retarget the walk, symlinks are not followed, and a child
+    /// whose `st_dev` differs from the cache root is left in place.
+    static func removeContentsSafely(atPath dirPath: String, home: String) -> (bytes: UInt64, files: Int, errors: [String]) {
         guard !isSymlink(dirPath), isPathAllowed(dirPath, home: home) else {
             return (0, 0, ["Blocked unsafe path: \(dirPath)"])
         }
-        // Verify O_NOFOLLOW | O_DIRECTORY at the kernel level before listing/deleting
-        // so a symlink swap after scan cannot retarget the cleanup.
-        let dirFD = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        let dirFD = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard dirFD >= 0 else {
             return (0, 0, ["Blocked symlink or non-directory: \(dirPath)"])
         }
         defer { Darwin.close(dirFD) }
 
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(atPath: dirPath) else {
-            return (0, 0, [])
+        var rootStat = stat()
+        guard fstat(dirFD, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+            return (0, 0, ["Blocked symlink or non-directory: \(dirPath)"])
         }
+
+        removeContentsTestHook?()
+        return unlinkTree(
+            dirFD: dirFD,
+            logicalPath: dirPath,
+            home: home,
+            rootDev: rootStat.st_dev,
+            depth: 0
+        )
+    }
+
+    private static func unlinkTree(
+        dirFD: Int32,
+        logicalPath: String,
+        home: String,
+        rootDev: dev_t,
+        depth: Int
+    ) -> (bytes: UInt64, files: Int, errors: [String]) {
+        if depth > 128 {
+            return (0, 0, ["Skipped too-deep directory: \(logicalPath)"])
+        }
+        let listFD = Darwin.dup(dirFD)
+        guard listFD >= 0 else {
+            return (0, 0, ["Could not list directory: \(logicalPath)"])
+        }
+        guard let dirp = fdopendir(listFD) else {
+            Darwin.close(listFD)
+            return (0, 0, ["Could not list directory: \(logicalPath)"])
+        }
+        defer { closedir(dirp) }
 
         var bytes: UInt64 = 0
         var files = 0
         var errors: [String] = []
 
-        for entry in entries {
-            let childPath = (dirPath as NSString).appendingPathComponent(entry)
-            if isSymlink(childPath) {
-                errors.append("Skipped symlink: \(entry)")
+        while let ent = readdir(dirp) {
+            guard let name = direntName(ent), name != ".", name != ".." else { continue }
+            let childLogical = (logicalPath as NSString).appendingPathComponent(name)
+            var st = stat()
+            let stRc = name.withCString { fstatat(dirFD, $0, &st, AT_SYMLINK_NOFOLLOW) }
+            guard stRc == 0 else {
+                errors.append("Could not stat \(name)")
                 continue
             }
-            guard isPathAllowed(childPath, home: home) else {
-                errors.append("Blocked unsafe entry: \(childPath)")
+            let kind = st.st_mode & S_IFMT
+            if kind == S_IFLNK {
+                errors.append("Skipped symlink: \(name)")
                 continue
             }
-            let stats = measureEntry(atPath: childPath, home: home)
-            do {
-                try fm.removeItem(atPath: childPath)
-                bytes += stats.bytes
-                files += max(1, stats.files)
-            } catch {
-                errors.append("Could not remove \(entry): \(error.localizedDescription)")
+            if st.st_dev != rootDev {
+                errors.append("Skipped mountpoint: \(name)")
+                continue
+            }
+            guard isPathAllowed(childLogical, home: home, followSymlinks: false) else {
+                errors.append("Blocked unsafe entry: \(childLogical)")
+                continue
+            }
+            if kind == S_IFDIR {
+                let childFD = name.withCString {
+                    openat(dirFD, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                }
+                guard childFD >= 0 else {
+                    errors.append("Could not open \(name)")
+                    continue
+                }
+                let sub = unlinkTree(
+                    dirFD: childFD,
+                    logicalPath: childLogical,
+                    home: home,
+                    rootDev: rootDev,
+                    depth: depth + 1
+                )
+                Darwin.close(childFD)
+                bytes += sub.bytes
+                files += sub.files
+                errors.append(contentsOf: sub.errors)
+                if name.withCString({ unlinkat(dirFD, $0, AT_REMOVEDIR) }) != 0, errno != ENOTEMPTY {
+                    errors.append("Could not remove directory \(name): \(String(cString: strerror(errno)))")
+                }
+            } else {
+                let size = st.st_size > 0 ? UInt64(st.st_size) : 0
+                if name.withCString({ unlinkat(dirFD, $0, 0) }) == 0 {
+                    bytes += size
+                    files += 1
+                } else {
+                    errors.append("Could not remove \(name): \(String(cString: strerror(errno)))")
+                }
             }
         }
         return (bytes, files, errors)
     }
 
-    private static func measureEntry(atPath path: String, home: String) -> (bytes: UInt64, files: Int) {
-        guard !isSymlink(path) else { return (0, 0) }
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else { return (0, 0) }
-        if isDir.boolValue {
-            return measureDirectory(atPath: path, home: home)
+    private static func direntName(_ entry: UnsafeMutablePointer<dirent>) -> String? {
+        let namlen = Int(entry.pointee.d_namlen)
+        guard namlen > 0 else { return nil }
+        return withUnsafePointer(to: &entry.pointee.d_name) { namePtr in
+            namePtr.withMemoryRebound(to: UInt8.self, capacity: namlen) { bytes in
+                let buf = UnsafeBufferPointer(start: bytes, count: namlen)
+                return String(bytes: buf, encoding: .utf8)
+            }
         }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
-        return (size, 1)
     }
 
     // MARK: - Formatting & External Tools
@@ -555,25 +682,31 @@ enum DiskCleanupEngine {
         SystemStats.formatSize(bytes)
     }
 
-    private static func findExecutable(named name: String) -> String? {
-        let candidates = [
-            "/opt/homebrew/bin/\(name)",
-            "/usr/local/bin/\(name)",
-            "\(NSHomeDirectory())/.local/bin/\(name)",
-            "\(NSHomeDirectory())/Library/pnpm/\(name)",
-        ]
-        if let hit = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
-            return hit
-        }
-        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
-            for dir in pathEnv.split(separator: ":") {
-                let candidate = "\(dir)/\(name)"
-                if FileManager.default.isExecutableFile(atPath: candidate) {
-                    return candidate
-                }
-            }
+    /// Resolve `docker` / `pnpm` under fixed trusted prefixes only.
+    static func trustedExecutable(named name: String, isExecutable: (String) -> Bool) -> String? {
+        guard !name.isEmpty, !name.contains("/"), !name.hasPrefix("-"), !name.contains("..") else { return nil }
+        for root in trustedBinaryRoots {
+            let path = (root as NSString).appendingPathComponent(name)
+            if isExecutable(path) { return path }
         }
         return nil
+    }
+
+    private static func findExecutable(named name: String) -> String? {
+        trustedExecutable(named: name) { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// Empty private directory from `mkdtemp`, not `TMPDIR` / `NSTemporaryDirectory()`.
+    static func makePrivateWorkDirectory() -> URL? {
+        let template = "/tmp/processx-pnpm-XXXXXX"
+        var bytes = Array(template.utf8CString)
+        let created: String? = bytes.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress, mkdtemp(base) != nil else { return nil }
+            return String(cString: base)
+        }
+        guard let created else { return nil }
+        _ = chmod(created, 0o700)
+        return URL(fileURLWithPath: created, isDirectory: true)
     }
 
     static func isDockerDaemonResponsive() -> Bool {

@@ -467,6 +467,22 @@ final class Monitor: ObservableObject {
 
     // MARK: - actions
 
+    /// Re-check pid + path + kernel start time immediately before `setpriority`.
+    /// A sample can be a couple of seconds old; the pid may have been recycled.
+    @discardableResult
+    static func setBackgroundIfSameProcess(
+        _ pid: pid_t,
+        _ on: Bool,
+        path: String,
+        startedAtSec: UInt64,
+        startedAtUsec: UInt64
+    ) -> Bool {
+        guard isSameProcess(pid, path: path, startedAtSec: startedAtSec, startedAtUsec: startedAtUsec) else {
+            return false
+        }
+        return Throttle.setBackground(pid, on)
+    }
+
     /// `manual` relaxes the media guard: an explicit click is not a surprise.
     @discardableResult
     func throttle(pids: [pid_t], origin: ThrottleOrigin, manual: Bool) -> AppliedChange {
@@ -482,7 +498,9 @@ final class Monitor: ObservableObject {
                 refusals.append("\(p.name): \(why)")
                 continue
             }
-            guard Throttle.setBackground(pid, true) else {
+            guard Self.setBackgroundIfSameProcess(
+                pid, true, path: p.path, startedAtSec: p.startedAt, startedAtUsec: p.startedAtUsec
+            ) else {
                 refusals.append("\(p.name): kernel refused")
                 continue
             }
@@ -505,9 +523,9 @@ final class Monitor: ObservableObject {
         for pid in pids {
             guard let rec = store.record(pid) else { continue }
             // Identity guard: never lift a throttle off a recycled pid.
-            if let p = model.byPID[pid], p.path == rec.path,
-               (rec.startedAtSec == 0 || (p.startedAt == rec.startedAtSec && p.startedAtUsec == rec.startedAtUsec)) {
-                _ = Throttle.setBackground(pid, false)
+            if Self.setBackgroundIfSameProcess(
+                pid, false, path: rec.path, startedAtSec: rec.startedAtSec, startedAtUsec: rec.startedAtUsec
+            ) {
                 n += 1
             }
             store.remove(pid)
@@ -553,10 +571,7 @@ final class Monitor: ObservableObject {
             return local
         }
         guard let g = model.group(for: key) else { return nil }
-        let normName = g.name.lowercased()
-        if let asys = asysCaps[normName] ?? asysCaps.values.first(where: {
-            $0.label.lowercased() == normName || normName.contains($0.label.lowercased())
-        }) {
+        if let asys = AsysBridge.cap(named: g.name, in: asysCaps) {
             let stagePct: Double
             if asys.stage == "hard" {
                 stagePct = 25.0
@@ -569,15 +584,8 @@ final class Monitor: ObservableObject {
                 key: key,
                 name: g.name,
                 percent: stagePct,
-                targets: asys.pids.map { pid in
-                    let sample = model.byPID[pid]
-                    let info = sample == nil ? processBSDInfo(of: pid) : nil
-                    return CapTarget(
-                        pid: pid,
-                        path: sample?.path ?? executablePath(of: pid) ?? "",
-                        startedAtSec: sample?.startedAt ?? info.map { UInt64($0.pbi_start_tvsec) } ?? 0,
-                        startedAtUsec: sample?.startedAtUsec ?? info.map { UInt64($0.pbi_start_tvusec) } ?? 0
-                    )
+                targets: asys.held.map { h in
+                    CapTarget(pid: h.pid, path: h.path, startedAtSec: h.startedAtSec, startedAtUsec: h.startedAtUsec)
                 },
                 at: asys.since,
                 achieved: asys.cpuPct,
@@ -631,12 +639,11 @@ final class Monitor: ObservableObject {
     func clearCap(key: String, name: String) {
         capper.clear(key)
         caps = capper.snapshot()
-        let normName = name.lowercased()
-        if let matching = asysCaps.first(where: { $0.key == normName || $0.value.label.lowercased() == normName || normName.contains($0.key) }) {
-            AsysBridge.uncap(label: matching.value.label, pids: matching.value.pids)
-            asysCaps.removeValue(forKey: matching.key)
-        } else {
-            AsysBridge.uncap(label: name, pids: [])
+        if let matching = AsysBridge.cap(named: name, in: asysCaps) {
+            AsysBridge.uncap(label: matching.label, held: matching.held)
+            asysCaps.removeValue(forKey: matching.label.lowercased())
+        } else if AsysBridge.isSafeLabel(name) {
+            AsysBridge.uncap(label: name, held: [])
         }
         lastMessage = "Cap removed from \(name) — running at full speed again"
     }
@@ -885,10 +892,11 @@ final class Monitor: ObservableObject {
     private func rescueFrontThrottles(frontPID: pid_t? = nil) -> Bool {
         var rescued = false
         for rec in store.all where rec.origin != .manual {
-            if let p = model.byPID[rec.pid], p.path == rec.path,
-               (rec.startedAtSec == 0 || (p.startedAt == rec.startedAtSec && p.startedAtUsec == rec.startedAtUsec)),
-               model.isFront(p.groupKey) || rec.pid == frontPID {
-                _ = Throttle.setBackground(rec.pid, false)
+            if let p = model.byPID[rec.pid],
+               model.isFront(p.groupKey) || rec.pid == frontPID,
+               Self.setBackgroundIfSameProcess(
+                   rec.pid, false, path: rec.path, startedAtSec: rec.startedAtSec, startedAtUsec: rec.startedAtUsec
+               ) {
                 store.remove(rec.pid)
                 hotStreak[rec.pid] = nil
                 rescued = true
@@ -935,7 +943,9 @@ final class Monitor: ObservableObject {
         var applied: [String] = []
         for pid in toTame {
             guard let p = model.byPID[pid] else { continue }
-            guard Throttle.setBackground(pid, true) else { continue }
+            guard Self.setBackgroundIfSameProcess(
+                pid, true, path: p.path, startedAtSec: p.startedAt, startedAtUsec: p.startedAtUsec
+            ) else { continue }
             let display = Grouping.appName(of: p.path) ?? p.name
             store.add(ThrottleRecord(pid: pid, path: p.path, name: display, origin: .auto, at: Date(),
                                      startedAtSec: p.startedAt, startedAtUsec: p.startedAtUsec))

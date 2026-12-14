@@ -277,6 +277,17 @@ enum SelfTest {
         check("interval CPU computed", live.contains { $0.cpuPct > 0 },
               "busiest: \(busiest.map { "\($0.name) \(String(format: "%.1f", $0.cpuPct))%" } ?? "none")")
 
+        let fullComm = [UInt8](repeating: 0x41, count: 16)
+        check("pbi_comm decode stays inside a 16-byte buffer with no NUL",
+              Sampler.commString(from: fullComm) == String(repeating: "A", count: 16))
+        let nulComm: [UInt8] = [0x79, 0x65, 0x73, 0x00, 0xFF, 0xFF, 0xFF]
+        check("pbi_comm decode stops at the first NUL", Sampler.commString(from: nulComm) == "yes")
+        if let selfComm = live.first(where: { $0.pid == getpid() })?.name, !selfComm.isEmpty {
+            check("live pbi_comm decode is bounded", selfComm.utf8.count <= 255, selfComm)
+        } else {
+            check("live pbi_comm decode is bounded", live.contains { !$0.name.isEmpty && $0.name.utf8.count <= 255 })
+        }
+
         print("\n[throttle] real setpriority round-trip on our own child")
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/yes")
@@ -358,6 +369,35 @@ enum SelfTest {
                 // The guard that matters most: never throttle ourselves.
                 let selfChange = m.throttle(pids: [getpid()], origin: .manual, manual: true)
                 check("refuses to throttle ProcessX itself", selfChange.pids.isEmpty)
+
+                // M2: a sample that outlives its process must not reach setpriority.
+                let stale = Process()
+                stale.executableURL = URL(fileURLWithPath: "/bin/sleep")
+                stale.arguments = ["30"]
+                try stale.run()
+                let stalePid = stale.processIdentifier
+                Thread.sleep(forTimeInterval: 0.3)
+                m.tick()
+                if let sampled = m.model.byPID[stalePid] {
+                    check("M2 sampled the sacrificial process", true)
+                    let beforeBand = priority(stalePid)
+                    let rejected = Monitor.setBackgroundIfSameProcess(
+                        stalePid, true, path: "/usr/bin/false",
+                        startedAtSec: sampled.startedAt, startedAtUsec: sampled.startedAtUsec)
+                    check("M2 re-check rejects a mismatched path before setpriority", !rejected)
+                    check("M2 mismatched path leaves priority unchanged", priority(stalePid) == beforeBand,
+                          "before=\(beforeBand) now=\(priority(stalePid))")
+                    let wrongStart = Monitor.setBackgroundIfSameProcess(
+                        stalePid, true, path: sampled.path,
+                        startedAtSec: sampled.startedAt &+ 3, startedAtUsec: sampled.startedAtUsec)
+                    check("M2 re-check rejects a mismatched start time before setpriority", !wrongStart)
+                } else {
+                    check("M2 sampled the sacrificial process", false, "pid \(stalePid) missing after tick")
+                }
+                stale.terminate()
+                stale.waitUntilExit()
+                let afterExit = m.throttle(pids: [stalePid], origin: .manual, manual: true)
+                check("M2 re-check refuses throttle after the sampled process exits", afterExit.pids.isEmpty)
 
                 child.terminate()
             } catch {
@@ -675,7 +715,7 @@ enum SelfTest {
             check("AsysBridge extracts stage and cpuPct", activeCaps["testapp"]?.stage == "hard" && activeCaps["testapp"]?.cpuPct == 24.5)
 
             // Test uncap via AsysBridge
-            AsysBridge.uncap(label: "TestApp", pids: [])
+            AsysBridge.uncap(label: "TestApp", held: [])
             if let ctlData = try? Data(contentsOf: controlURL),
                let ctlObj = try? JSONSerialization.jsonObject(with: ctlData) as? [String: Any],
                let released = ctlObj["apps_released_until"] as? [String: Double] {
@@ -688,6 +728,63 @@ enum SelfTest {
             let capper = Capper()
             capper.reconcileWithDisk()
             check("Capper reconciles with disk without error", true)
+
+            check("asys rejects an empty label", !AsysBridge.isSafeLabel(""))
+            check("asys rejects a flag-shaped label", !AsysBridge.isSafeLabel("--yes"))
+            check("asys rejects a label with a newline", !AsysBridge.isSafeLabel("app\n--yes"))
+            check("asys accepts a normal label", AsysBridge.isSafeLabel("TestApp") && AsysBridge.isSafeLabel("Google Chrome"))
+
+            let letterCap = AsysBridge.ActiveCap(
+                label: "c", stage: "hard", cpuPct: 1, since: Date(), held: [])
+            let letterMap = ["c": letterCap]
+            check("asys label match is exact, not a substring",
+                  AsysBridge.cap(named: "Google Chrome", in: letterMap) == nil)
+            check("asys exact label still matches",
+                  AsysBridge.cap(named: "c", in: letterMap)?.label == "c")
+            check("asys empty name does not match", AsysBridge.cap(named: "", in: letterMap) == nil)
+            check("asys flag name does not match", AsysBridge.cap(named: "--yes", in: letterMap) == nil)
+
+            let badStatus: [String: Any] = [
+                "owner_pid": myPid,
+                "updated": Date().timeIntervalSince1970,
+                "groups": [
+                    ["label": "", "stage": "hard", "cpu_pct": 1.0, "since": nowSec, "pids": [myPid]],
+                    ["label": "--yes", "stage": "hard", "cpu_pct": 1.0, "since": nowSec, "pids": [myPid]],
+                ]
+            ]
+            let badData = try JSONSerialization.data(withJSONObject: badStatus)
+            try badData.write(to: statusURL, options: .atomic)
+            let rejectedCaps = AsysBridge.readActiveCaps()
+            check("asys drops empty and flag labels from cap-status.json", rejectedCaps.isEmpty)
+
+            let sleeper = Process()
+            sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            sleeper.arguments = ["30"]
+            try sleeper.run()
+            let spid = sleeper.processIdentifier
+            _ = kill(spid, SIGSTOP)
+            Thread.sleep(forTimeInterval: 0.2)
+            if let info = processBSDInfo(of: spid), let spath = executablePath(of: spid) {
+                let held = AsysBridge.HeldProcess(
+                    pid: spid, path: spath,
+                    startedAtSec: UInt64(info.pbi_start_tvsec),
+                    startedAtUsec: UInt64(info.pbi_start_tvusec))
+                let wrong = AsysBridge.HeldProcess(
+                    pid: spid, path: spath,
+                    startedAtSec: held.startedAtSec &+ 9,
+                    startedAtUsec: held.startedAtUsec)
+                check("asys identity mismatch does not SIGCONT",
+                      AsysBridge.resumeIfSame([wrong]) == 0 && stopped(spid))
+                AsysBridge.uncap(label: "--yes", held: [held])
+                check("asys refuses --app flag injection and leaves the process stopped", stopped(spid))
+                let controlText = (try? String(contentsOf: controlURL, encoding: .utf8)) ?? ""
+                check("asys did not record a --yes hold-off", !controlText.contains("--yes"))
+                check("asys SIGCONT only after isSameProcess matches",
+                      AsysBridge.resumeIfSame([held]) == 1 && !stopped(spid))
+            } else {
+                check("asys identity snapshot of sacrificial sleep", false)
+            }
+            sleeper.terminate()
 
             // Cleanup test files
             try? FileManager.default.removeItem(at: statusURL)
@@ -1284,6 +1381,16 @@ enum SelfTest {
             "\(fakeHome)/.cache/.env",
             "\(fakeHome)/.cache/.env.local",
             "\(fakeHome)/Library/Caches/foo/.git/config",
+            "\(fakeHome)/Library/Application Support/Claude",
+            "\(fakeHome)/Library/Application Support/Claude/claude_desktop_config.json",
+            "\(fakeHome)/Library/Application Support/Cursor/User",
+            "\(fakeHome)/Library/Application Support/Codex",
+            "\(fakeHome)/.cursor",
+            "\(fakeHome)/.cursor/argv.json",
+            "\(fakeHome)/.orca",
+            "\(fakeHome)/.zshrc",
+            "\(fakeHome)/.gitconfig",
+            "\(fakeHome)/.npmrc",
             "\(fakeHome)",
             "/System",
         ]
@@ -1330,6 +1437,120 @@ enum SelfTest {
               FileManager.default.fileExists(atPath: symSecret.path))
         try? FileManager.default.removeItem(at: symHome)
 
+        let h1 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("px-h1-\(getpid())", isDirectory: true)
+        let h1Home = h1.appendingPathComponent("home", isDirectory: true)
+        let h1Cache = h1Home.appendingPathComponent("Library/Caches/pnpm", isDirectory: true)
+        let h1Proj = h1Cache.appendingPathComponent("proj", isDirectory: true)
+        let h1Git = h1Proj.appendingPathComponent(".git", isDirectory: true)
+        let h1Claude = h1Proj.appendingPathComponent(".claude", isDirectory: true)
+        let h1OK = h1Proj.appendingPathComponent("ok.txt")
+        let h1GitFile = h1Git.appendingPathComponent("HEAD")
+        let h1ClaudeFile = h1Claude.appendingPathComponent("secret.txt")
+        let h1Plain = h1Cache.appendingPathComponent("plain.txt")
+        let h1Victim = h1.appendingPathComponent("victim", isDirectory: true)
+        let h1Secret = h1Victim.appendingPathComponent("secret.txt")
+        try? FileManager.default.createDirectory(at: h1Git, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: h1Claude, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: h1Victim, withIntermediateDirectories: true)
+        try? Data("ok".utf8).write(to: h1OK)
+        try? Data("plain".utf8).write(to: h1Plain)
+        try? Data("ref: main".utf8).write(to: h1GitFile)
+        try? Data("claude-secret".utf8).write(to: h1ClaudeFile)
+        try? Data("do-not-delete".utf8).write(to: h1Secret)
+        try? FileManager.default.createSymbolicLink(
+            at: h1Proj.appendingPathComponent("link"),
+            withDestinationURL: h1Victim)
+        let h1Removed = DiskCleanupEngine.removeContentsSafely(atPath: h1Cache.path, home: h1Home.path)
+        check("H1 fd unlink removes allowed files",
+              !FileManager.default.fileExists(atPath: h1OK.path)
+              && !FileManager.default.fileExists(atPath: h1Plain.path)
+              && h1Removed.files >= 2,
+              "files=\(h1Removed.files) errors=\(h1Removed.errors)")
+        check("H1 nested .git is not deleted",
+              FileManager.default.fileExists(atPath: h1GitFile.path))
+        check("H1 nested .claude is not deleted",
+              FileManager.default.fileExists(atPath: h1ClaudeFile.path))
+        check("H1 symlink child is not followed",
+              FileManager.default.fileExists(atPath: h1Secret.path))
+
+        let h1Yarn = h1Home.appendingPathComponent("Library/Caches/Yarn", isDirectory: true)
+        try? FileManager.default.createDirectory(at: h1Yarn, withIntermediateDirectories: true)
+        let h1Gone = h1Yarn.appendingPathComponent("gone.txt")
+        try? Data("gone".utf8).write(to: h1Gone)
+        DiskCleanupEngine.removeContentsTestHook = {
+            let real = h1Home.appendingPathComponent("Library/Caches/Yarn.real")
+            try? FileManager.default.moveItem(at: h1Yarn, to: real)
+            try? FileManager.default.createSymbolicLink(at: h1Yarn, withDestinationURL: h1Victim)
+        }
+        _ = DiskCleanupEngine.removeContentsSafely(atPath: h1Yarn.path, home: h1Home.path)
+        DiskCleanupEngine.removeContentsTestHook = nil
+        let h1RealGone = h1Home.appendingPathComponent("Library/Caches/Yarn.real/gone.txt")
+        check("H1 symlink swap after open still deletes the original inode",
+              !FileManager.default.fileExists(atPath: h1RealGone.path))
+        check("H1 symlink swap after open does not delete the new target",
+              FileManager.default.fileExists(atPath: h1Secret.path))
+
+        let h1LinkRoot = h1Home.appendingPathComponent("Library/Caches/bun")
+        try? FileManager.default.removeItem(at: h1LinkRoot)
+        try? FileManager.default.createSymbolicLink(at: h1LinkRoot, withDestinationURL: h1Victim)
+        let h1Blocked = DiskCleanupEngine.removeContentsSafely(atPath: h1LinkRoot.path, home: h1Home.path)
+        check("H1 O_NOFOLLOW refuses a cache root that is already a symlink",
+              h1Blocked.files == 0 && FileManager.default.fileExists(atPath: h1Secret.path))
+        try? FileManager.default.removeItem(at: h1)
+
+        if let work = DiskCleanupEngine.makePrivateWorkDirectory() {
+            let mode = SecureIO.mode(of: work.path) ?? 0
+            check("pnpm work directory comes from mkdtemp, not TMPDIR",
+                  work.path.hasPrefix("/tmp/processx-pnpm-"),
+                  "path=\(work.path)")
+            check("pnpm work directory is mode 0700 and empty",
+                  mode == 0o700 && ((try? FileManager.default.contentsOfDirectory(atPath: work.path)) ?? ["x"]).isEmpty,
+                  String(mode, radix: 8))
+            try? FileManager.default.removeItem(at: work)
+        } else {
+            check("pnpm work directory comes from mkdtemp, not TMPDIR", false, "mkdtemp failed")
+        }
+        check("docker/pnpm lookup ignores ~/.local/bin and PATH",
+              DiskCleanupEngine.trustedExecutable(named: "docker", isExecutable: { $0.hasSuffix("/.local/bin/docker") }) == nil)
+        check("docker/pnpm lookup accepts /opt/homebrew/bin",
+              DiskCleanupEngine.trustedExecutable(named: "docker", isExecutable: { $0 == "/opt/homebrew/bin/docker" })
+                == "/opt/homebrew/bin/docker")
+
+        let l1 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("px-l1-\(getpid())", isDirectory: true)
+        let l1Support = l1.appendingPathComponent("Library/Application Support/ProcessX", isDirectory: true)
+        check("ProcessX support directory is created at 0700",
+              SecureIO.ensureDirectory(l1Support, mode: 0o700) && SecureIO.mode(of: l1Support.path) == 0o700,
+              String(SecureIO.mode(of: l1Support.path) ?? 0, radix: 8))
+        let savedCaps = CapPersistence.url
+        let l1Caps = l1Support.appendingPathComponent("caps.json")
+        CapPersistence.url = l1Caps
+        CapPersistence.write([])
+        check("caps.json is written at 0600", SecureIO.mode(of: l1Caps.path) == 0o600,
+              String(SecureIO.mode(of: l1Caps.path) ?? 0, radix: 8))
+        CapPersistence.url = savedCaps
+        let l1Throttle = l1Support.appendingPathComponent("throttles.json")
+        SecureIO.writeAtomically(Data("[]".utf8), to: l1Throttle, mode: 0o600)
+        check("throttles.json is written at 0600", SecureIO.mode(of: l1Throttle.path) == 0o600,
+              String(SecureIO.mode(of: l1Throttle.path) ?? 0, radix: 8))
+        let savedLog = Audit.logURL
+        let l1Log = l1.appendingPathComponent("Logs/ProcessX/audit.log")
+        try? FileManager.default.createDirectory(at: l1Log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        Audit.logURL = l1Log
+        check("audit.log append opens a regular file", Audit.appendNoFollow("v1.2.9\n"))
+        check("audit.log is mode 0600", SecureIO.mode(of: l1Log.path) == 0o600,
+              String(SecureIO.mode(of: l1Log.path) ?? 0, radix: 8))
+        let l1Secret = l1.appendingPathComponent("secret-log.txt")
+        try? Data("SECRET".utf8).write(to: l1Secret)
+        try? FileManager.default.removeItem(at: l1Log)
+        try? FileManager.default.createSymbolicLink(at: l1Log, withDestinationURL: l1Secret)
+        check("audit.log rejects a symlink", !Audit.appendNoFollow("pwned\n"))
+        let secretBody = (try? String(contentsOf: l1Secret, encoding: .utf8)) ?? ""
+        check("audit.log symlink was not followed", secretBody == "SECRET", secretBody)
+        Audit.logURL = savedLog
+        try? FileManager.default.removeItem(at: l1)
+
         print("\n[integrations] DiskX & ASYS resolution + dev-scan JSON parser")
         let sampleAsysJSON = """
         {
@@ -1365,10 +1586,12 @@ enum SelfTest {
               && parsedAsys?.findings.first?.reclaimableBytes == 2_147_483_648)
         check("malformed asys JSON returns nil", SystemIntegrations.parseAsysDevScanJSON(Data("not json".utf8)) == nil)
 
-        let missingCLI = SystemIntegrations.findAsysCLI(home: "/nonexistent", pathEnv: "/nonexistent/bin", isExecutable: { _ in false })
+        let missingCLI = SystemIntegrations.findAsysCLI(isExecutable: { _ in false })
         check("missing asys CLI returns nil gracefully", missingCLI == nil)
-        let hitCLI = SystemIntegrations.findAsysCLI(home: "/Users/test", pathEnv: "", isExecutable: { $0 == "/Users/test/.local/bin/asys" })
-        check("finds asys CLI in ~/.local/bin", hitCLI == "/Users/test/.local/bin/asys")
+        let hitCLI = SystemIntegrations.findAsysCLI(isExecutable: { $0 == "/opt/homebrew/bin/asys" })
+        check("finds asys CLI in /opt/homebrew/bin", hitCLI == "/opt/homebrew/bin/asys")
+        let localCLI = SystemIntegrations.findAsysCLI(isExecutable: { $0 == "/Users/test/.local/bin/asys" })
+        check("does not search ~/.local/bin or PATH for asys", localCLI == nil)
 
         let diskXViaWorkspace = SystemIntegrations.resolveAppURL(
             bundleID: SystemIntegrations.diskXBundleID,

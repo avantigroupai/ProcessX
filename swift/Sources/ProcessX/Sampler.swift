@@ -30,6 +30,13 @@ struct ProcSample {
 
 /// Reads the process table via libproc. No subprocesses, no text parsing.
 final class Sampler {
+    /// Decode `pbi_comm` (`char[MAXCOMLEN]`, 16 bytes) without reading past the buffer.
+    /// A 16-byte name with no trailing NUL stays inside the array.
+    static func commString<S: Sequence>(from bytes: S) -> String where S.Element == UInt8 {
+        let raw = bytes.prefix(while: { $0 != 0 })
+        return String(decoding: raw, as: UTF8.self)
+    }
+
     /// A task in the Darwin background band reports pti_priority 4; a normal
     /// foreground task reports ~26–31. Measured directly against taskpolicy -b/-B.
     static let bgBand: Int32 = 4
@@ -98,8 +105,8 @@ final class Sampler {
                 pct = ns / 1_000_000_000.0 / elapsed * 100.0
             }
 
-            let comm = withUnsafeBytes(of: info.pbsd.pbi_comm) {
-                String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+            let comm = withUnsafeBytes(of: info.pbsd.pbi_comm) { raw in
+                Self.commString(from: raw)
             }
             let path = path(of: pid)
 

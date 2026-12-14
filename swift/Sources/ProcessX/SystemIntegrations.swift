@@ -73,28 +73,11 @@ enum SystemIntegrations {
 
     // MARK: - ASYS CLI Discovery & Read-Only Scan
 
+    /// `asys` only under `/opt/homebrew/bin` or `/usr/local/bin`. Not `PATH`, not `~/.local/bin`.
     static func findAsysCLI(
-        home: String = NSHomeDirectory(),
-        pathEnv: String? = ProcessInfo.processInfo.environment["PATH"],
         isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
     ) -> String? {
-        let fixedCandidates = [
-            "\(home)/.local/bin/asys",
-            "/opt/homebrew/bin/asys",
-            "/usr/local/bin/asys",
-        ]
-        if let hit = fixedCandidates.first(where: isExecutable) {
-            return hit
-        }
-        if let pathEnv {
-            for dir in pathEnv.split(separator: ":") {
-                let candidate = "\(dir)/asys"
-                if isExecutable(candidate) {
-                    return candidate
-                }
-            }
-        }
-        return nil
+        DiskCleanupEngine.trustedExecutable(named: "asys", isExecutable: isExecutable)
     }
 
     static func parseAsysDevScanJSON(_ data: Data) -> AsysScanOutput? {

@@ -331,6 +331,8 @@ async function suiteE2E() {
     // State file persisted with identity (comm).
     const st = JSON.parse(fs.readFileSync(STATE, 'utf8'));
     check((st.bg || []).some((b) => b.pid === pid && b.comm), 'state file persisted with comm identity');
+    const stateMode = fs.statSync(STATE).mode & 0o777;
+    check(stateMode === 0o600, 'state file is mode 0600', `mode=0${stateMode.toString(8)}`);
     // Restore it.
     const rest = await req('POST', '/api/restore', { headers: sameOrigin, body: { pids: [pid] } });
     check((rest.json?.restored || []).some((r) => r.pid === pid), 'sacrificial pid restored');
@@ -428,8 +430,24 @@ async function suiteUnit() {
   try { buildModel(cyclic, new Map(), null); } catch { looped = true; }
   check(!looped, 'buildModel survives a cyclic ppid table');
   check(typeof mod.isSameComm === 'function', 'exports isSameComm');
-  eq(mod.isSameComm('/bin/zsh', '-zsh'), true, 'isSameComm matches login shell basename');
-  eq(mod.isSameComm('/bin/zsh', '/bin/sh'), false, 'isSameComm rejects substring mismatch (/bin/sh vs /bin/zsh)');
+  eq(mod.isSameComm('/bin/zsh', '-zsh'), false, 'full ps path is not accepted on basename equality alone');
+  eq(mod.isSameComm('-zsh', '/bin/zsh'), true, 'short ps comm still matches the expected basename');
+  eq(mod.isSameComm('/usr/bin/git', '/opt/homebrew/bin/git'), false, 'different full paths that share a basename do not match');
+  eq(mod.isSameComm('/bin/zsh', '/bin/zsh'), true, 'exact full path matches');
+  eq(mod.isSameComm('/bin/zsh', '/bin/sh'), false, 'isSameComm rejects a different path');
+  eq(mod.isSameComm('', '/bin/sleep'), false, 'empty live comm is rejected');
+  const sleeper = spawn('/bin/sleep', ['30']);
+  await sleep(200);
+  const ps = await run('/bin/ps', ['-p', String(sleeper.pid), '-o', 'comm=']);
+  const live = ps.out.trim();
+  check(live.length > 0, 'ps returned comm for sacrificial sleep', live);
+  if (live.includes('/')) {
+    eq(mod.isSameComm(live, '/bin/sleep'), true, 'live full ps path matches /bin/sleep');
+    eq(mod.isSameComm(live, '/usr/bin/sleep'), false, 'live full ps path rejects a different binary');
+  } else {
+    eq(mod.isSameComm(live, '/bin/sleep'), true, 'live short ps comm matches the sleep basename');
+  }
+  try { sleeper.kill('SIGKILL'); } catch { /* already gone */ }
 }
 
 // ---- WCAG contrast, computed straight from the CSS tokens (no browser) -------

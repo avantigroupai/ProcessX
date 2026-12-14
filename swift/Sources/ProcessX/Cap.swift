@@ -96,15 +96,16 @@ enum CapPersistence {
     /// Redirectable so `--selftest` can exercise the real recovery path against a
     /// throwaway file instead of clobbering the record of a running instance.
     nonisolated(unsafe) static var url: URL = {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("ProcessX", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("caps.json")
+        SecureIO.processXSupportDirectory().appendingPathComponent("caps.json")
     }()
 
     static func write(_ records: [CapRecord]) {
         guard let data = try? JSONEncoder().encode(records) else { return }
-        try? data.write(to: url, options: .atomic)
+        let parent = url.deletingLastPathComponent()
+        if parent.lastPathComponent == "ProcessX" {
+            SecureIO.ensureDirectory(parent, mode: 0o700)
+        }
+        SecureIO.writeAtomically(data, to: url, mode: 0o600)
     }
 
     static func read() -> [CapRecord] {

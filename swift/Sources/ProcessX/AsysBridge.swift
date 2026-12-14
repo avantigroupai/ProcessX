@@ -10,12 +10,50 @@ import Foundation
 ///   2. Records an uncap hold-off in `cap-control.json` (`apps_released_until[label] = now + 1800`) so asys does not re-cap it immediately.
 ///   3. Runs `agentic-sysadmin cap release --app <label>` in background if the CLI binary exists.
 enum AsysBridge {
+    /// Identity captured with `proc_pidpath` and `pbi_start_tvsec` / `pbi_start_tvusec`
+    /// at the moment `cap-active.json` is read. `SIGCONT` is sent only if
+    /// `isSameProcess` still matches this snapshot.
+    struct HeldProcess: Equatable {
+        let pid: pid_t
+        let path: String
+        let startedAtSec: UInt64
+        let startedAtUsec: UInt64
+    }
+
     struct ActiveCap: Equatable {
         let label: String
         let stage: String
         let cpuPct: Double
         let since: Date
-        let pids: [pid_t]
+        let held: [HeldProcess]
+
+        var pids: [pid_t] { held.map(\.pid) }
+    }
+
+    /// Exact-match label safe to pass as `--app`. Rejects empty strings and
+    /// anything that could be read as a flag (`--yes`).
+    static func isSafeLabel(_ label: String) -> Bool {
+        let bytes = Array(label.utf8)
+        guard (1...128).contains(bytes.count) else { return false }
+        func isAlnum(_ b: UInt8) -> Bool {
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        }
+        guard isAlnum(bytes[0]) else { return false }
+        for b in bytes.dropFirst() {
+            if isAlnum(b) || b == 32 || b == 46 || b == 95 || b == 45 { continue }
+            return false
+        }
+        return true
+    }
+
+    /// Case-insensitive exact label match. A label of `c` does not match `Google Chrome`.
+    static func cap(named name: String, in caps: [String: ActiveCap]) -> ActiveCap? {
+        guard isSafeLabel(name) else { return nil }
+        let key = name.lowercased()
+        guard let found = caps[key], found.label.lowercased() == key, isSafeLabel(found.label) else {
+            return nil
+        }
+        return found
     }
 
     private static var asysStateDir: URL {
@@ -43,33 +81,39 @@ enum AsysBridge {
             if now - updated > 90 { return [:] }
         }
 
-        // Read held pids from cap-active.json
-        var heldByLabel: [String: [pid_t]] = [:]
+        // Read held pids from cap-active.json and snapshot identity now.
+        var heldByLabel: [String: [HeldProcess]] = [:]
         if let activeData = try? Data(contentsOf: activeURL),
            let activeObj = try? JSONSerialization.jsonObject(with: activeData) as? [String: Any],
            let held = activeObj["held"] as? [[String: Any]] {
             for item in held {
-                guard let label = item["label"] as? String,
+                guard let label = item["label"] as? String, isSafeLabel(label),
                       let id = item["id"] as? [String: Any],
-                      let pid = id["pid"] as? pid_t, pid > 0 else { continue }
-                heldByLabel[label, default: []].append(pid)
+                      let pid = jsonPid(id["pid"]),
+                      let snap = snapshotHeld(pid) else { continue }
+                heldByLabel[label, default: []].append(snap)
             }
         }
 
         var result: [String: ActiveCap] = [:]
         if let groups = statusObj["groups"] as? [[String: Any]] {
             for g in groups {
-                guard let label = g["label"] as? String else { continue }
+                guard let label = g["label"] as? String, isSafeLabel(label) else { continue }
                 let stage = g["stage"] as? String ?? "capped"
                 let cpuPct = g["cpu_pct"] as? Double ?? 0.0
                 let sinceSec = g["since"] as? Double ?? Date().timeIntervalSince1970
-                let pids = heldByLabel[label] ?? (g["pids"] as? [pid_t] ?? [])
+                let held: [HeldProcess]
+                if let snapped = heldByLabel[label] {
+                    held = snapped
+                } else {
+                    held = jsonPids(g["pids"]).compactMap { snapshotHeld($0) }
+                }
                 let cap = ActiveCap(
                     label: label,
                     stage: stage,
                     cpuPct: cpuPct,
                     since: Date(timeIntervalSince1970: sinceSec),
-                    pids: pids
+                    held: held
                 )
                 result[label.lowercased()] = cap
             }
@@ -78,30 +122,23 @@ enum AsysBridge {
     }
 
     /// Uncap an app in asys:
-    /// 1. SIGCONT target pids immediately.
+    /// 1. SIGCONT only pids that still match the recorded identity.
     /// 2. Write hold-off to `cap-control.json`.
-    /// 3. Run CLI `agentic-sysadmin cap release --app <label>`.
-    static func uncap(label: String, pids: [pid_t]) {
-        // Step 1: Send SIGCONT immediately
-        for pid in pids where pid > 0 {
-            _ = kill(pid, SIGCONT)
-        }
+    /// 3. Run CLI `agentic-sysadmin cap release --app <label>` after label validation.
+    static func uncap(label: String, held: [HeldProcess]) {
+        guard isSafeLabel(label) else { return }
+        resumeIfSame(held)
 
-        // Step 2: Update cap-control.json with 30-minute hold-off (1800s)
         let now = Date().timeIntervalSince1970
         let until = now + 1800.0
         updateCapControl(label: label, until: until)
-
-        // Step 3: Run CLI if available
         invokeAsysRelease(label: label)
     }
 
     /// Uncap all apps in asys.
     static func uncapAll(activeCaps: [ActiveCap]) {
-        for cap in activeCaps {
-            for pid in cap.pids where pid > 0 {
-                _ = kill(pid, SIGCONT)
-            }
+        for cap in activeCaps where isSafeLabel(cap.label) {
+            resumeIfSame(cap.held)
         }
         let now = Date().timeIntervalSince1970
         let until = now + 1800.0
@@ -143,13 +180,53 @@ enum AsysBridge {
             "/Applications/AgenticSysadmin.app/Contents/Resources/bin/agentic-sysadmin",
             "/opt/homebrew/bin/agentic-sysadmin",
             "/usr/local/bin/agentic-sysadmin",
-            "\(NSHomeDirectory())/.cargo/bin/agentic-sysadmin"
         ]
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
+    /// `SIGCONT` each held pid only when `proc_pidpath` and the kernel start time
+    /// still match the snapshot taken while reading `cap-active.json`.
+    @discardableResult
+    static func resumeIfSame(_ held: [HeldProcess]) -> Int {
+        var resumed = 0
+        for h in held {
+            guard isSameProcess(h.pid, path: h.path, startedAtSec: h.startedAtSec, startedAtUsec: h.startedAtUsec) else {
+                continue
+            }
+            if kill(h.pid, SIGCONT) == 0 { resumed += 1 }
+        }
+        return resumed
+    }
+
+    private static func snapshotHeld(_ pid: pid_t) -> HeldProcess? {
+        guard pid > 0, let path = executablePath(of: pid), !path.isEmpty,
+              let info = processBSDInfo(of: pid) else { return nil }
+        let sec = UInt64(info.pbi_start_tvsec)
+        let usec = UInt64(info.pbi_start_tvusec)
+        guard sec > 0 else { return nil }
+        return HeldProcess(pid: pid, path: path, startedAtSec: sec, startedAtUsec: usec)
+    }
+
+    private static func jsonPid(_ value: Any?) -> pid_t? {
+        let n: Int64
+        if let num = value as? NSNumber {
+            n = num.int64Value
+        } else if let i = value as? Int {
+            n = Int64(i)
+        } else {
+            return nil
+        }
+        guard n > 0, n <= Int64(Int32.max) else { return nil }
+        return pid_t(n)
+    }
+
+    private static func jsonPids(_ value: Any?) -> [pid_t] {
+        guard let array = value as? [Any] else { return [] }
+        return array.compactMap { jsonPid($0) }
+    }
+
     private static func invokeAsysRelease(label: String) {
-        guard let bin = findAsysBinary() else { return }
+        guard isSafeLabel(label), let bin = findAsysBinary() else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: bin)

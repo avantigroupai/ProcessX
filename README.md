@@ -25,7 +25,7 @@ brew install --cask avantigroupai/tap/processx
 
 ### 2. Direct Notarized `.dmg` (macOS 26+, Apple Silicon & Intel)
 
-Download [`ProcessX-1.2.8-universal.dmg`](https://github.com/avantigroupai/ProcessX/releases/download/v1.2.8/ProcessX-1.2.8-universal.dmg) from [GitHub Releases](https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.8) and drag `ProcessX.app` to `/Applications`.
+Download [`ProcessX-1.2.9-universal.dmg`](https://github.com/avantigroupai/ProcessX/releases/download/v1.2.9/ProcessX-1.2.9-universal.dmg) from [GitHub Releases](https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.9) and drag `ProcessX.app` to `/Applications`.
 
 ## Why no other macOS tool can do a CPU cap like ProcessX
 
@@ -136,7 +136,7 @@ caps) live in `policy.json` and are loaded by the Node server under `lib/`.
   own) doesn't apply to a button you pressed. Deliberately not in the Node build,
   for the same reason as the cap: an HTTP endpoint that can kill applications is
   a worse idea than a menu item.
-- **Persistence** — applied throttles are recorded in `.processx-state.json`
+- **Persistence** — applied throttles are recorded in `~/Library/Application Support/ProcessX/.processx-state.json` (mode `0600`)
   (with the process's command path, so a reused PID is never mis-restored) and
   survive a server restart. Records for exited processes are pruned
   automatically.

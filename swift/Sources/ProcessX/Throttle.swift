@@ -60,9 +60,7 @@ final class ThrottleStore {
     private let url: URL
 
     init() {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("ProcessX", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dir = SecureIO.processXSupportDirectory()
         url = dir.appendingPathComponent("throttles.json")
         load()
     }
@@ -115,6 +113,6 @@ final class ThrottleStore {
 
     private func save() {
         guard let data = try? JSONEncoder().encode(Array(records.values)) else { return }
-        try? data.write(to: url, options: .atomic)
+        SecureIO.writeAtomically(data, to: url, mode: 0o600)
     }
 }
