@@ -36,6 +36,7 @@ final class Monitor: ObservableObject {
     @Published private(set) var totalCPU: Double = 0      // % of the whole machine
     @Published private(set) var gpu: Int?
     @Published private(set) var memory = MemoryStats()
+    @Published private(set) var disk = DiskStats()
     private(set) var throttled: [ThrottleRecord] = []
     /// Groups currently held under a hard CPU cap (suspend/resume duty cycle).
     private(set) var caps: [CapRecord] = []
@@ -63,6 +64,10 @@ final class Monitor: ObservableObject {
     /// extra privilege, so it costs nothing to always have on.
     private var lastGPUTimeByPID: [pid_t: UInt64] = [:]
     private var lastGPUSampleAt: Date?
+    private var lastMemorySample: MemoryStats?
+    private var lastMemorySampleAt: Date?
+    private var cachedDisk: DiskStats?
+    private var lastDiskSampleAt: Date?
 
     /// User-adjustable column widths — dragged from the header, persisted
     /// across launches. These are the *preference* the drag handle writes;
@@ -347,10 +352,33 @@ final class Monitor: ObservableObject {
 
     /// Everything the window reads and the rest of the app does not.
     private func publishForUI() {
+        let now = Date()
+        let memElapsed = lastMemorySampleAt.map { now.timeIntervalSince($0) } ?? 0
+        let mem = SystemStats.memory(previous: lastMemorySample, elapsedSeconds: memElapsed)
+        lastMemorySample = mem
+        lastMemorySampleAt = now
+
+        if let cached = cachedDisk, let lastDisk = lastDiskSampleAt, now.timeIntervalSince(lastDisk) < 4.0 {
+            disk = cached
+        } else {
+            let freshDisk = SystemStats.disk()
+            cachedDisk = freshDisk
+            lastDiskSampleAt = now
+            disk = freshDisk
+        }
+
         totalCPU = lastCPU
         gpu = lastGPU
-        memory = SystemStats.memory()
+        memory = mem
         refreshVisible()
+    }
+
+    var swapDiskDiagnosis: SwapDiskDiagnosis {
+        SystemStats.diagnose(memory: memory, disk: disk)
+    }
+
+    func topMemoryGroups(limit: Int = 3) -> [ProcGroup] {
+        Array(model.groups.sorted { $0.mem > $1.mem }.prefix(limit))
     }
 
     // MARK: - sampling

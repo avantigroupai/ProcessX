@@ -22,12 +22,17 @@ func fmtBytes(_ b: UInt64) -> String {
 
 struct MenuContent: View {
     @ObservedObject var monitor: Monitor
+    @State private var showDiskSwapDetails = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider()
             tiles
+            if showDiskSwapDetails || monitor.disk.health != .healthy || monitor.swapDiskDiagnosis.isHeadroomTight || monitor.memory.isThrashing {
+                Divider()
+                diskSwapStrip
+            }
             Divider()
             controls
             Divider()
@@ -35,7 +40,7 @@ struct MenuContent: View {
             Divider()
             footer
         }
-        .frame(width: ms(460))
+        .frame(width: ms(520))
         // The popover is built only while it is open, so its lifetime *is* the
         // "someone is looking" signal — the monitor keeps publishing for as long
         // as this exists, even with the main window hidden behind everything.
@@ -93,8 +98,25 @@ struct MenuContent: View {
             Tile(icon: "memorychip", label: "Memory",
                  value: fmtBytes(monitor.memory.used),
                  ratio: monitor.memory.total > 0 ? Double(monitor.memory.used) / Double(monitor.memory.total) : 0,
-                 foot: monitor.memory.pressure == "normal" ? "pressure normal" : "pressure \(monitor.memory.pressure)",
-                 alert: monitor.memory.pressure != "normal")
+                 foot: monitor.memory.swapUsed > 0
+                    ? "swap \(SystemStats.formatSize(monitor.memory.swapUsed))"
+                    : (monitor.memory.pressure == "normal" ? "pressure normal" : "pressure \(monitor.memory.pressure)"),
+                 alert: monitor.memory.pressure != "normal" || monitor.memory.isThrashing)
+            Divider().frame(height: ms(52))
+            Button {
+                showDiskSwapDetails.toggle()
+            } label: {
+                Tile(icon: "internaldrive", label: "Disk",
+                     value: SystemStats.formatSize(monitor.disk.availableBytes),
+                     ratio: monitor.disk.usedRatio,
+                     foot: monitor.disk.health == .healthy
+                        ? "free · \(Int((monitor.disk.usedRatio * 100).rounded()))%"
+                        : "\(monitor.disk.health.label.lowercased()) · \(Int((monitor.disk.usedRatio * 100).rounded()))%",
+                     alert: monitor.disk.health != .healthy || monitor.swapDiskDiagnosis.isHeadroomTight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Click to toggle Swap & Disk performance diagnostics")
             Divider().frame(height: ms(52))
             Tile(icon: "tortoise", label: "Slowed",
                  value: "\(monitor.throttled.count)",
@@ -102,6 +124,39 @@ struct MenuContent: View {
                  foot: monitor.throttled.isEmpty ? "none" : monitor.throttled.prefix(2).map(\.name).joined(separator: ", "))
         }
         .padding(.vertical, ms(8))
+    }
+
+    private var diskSwapStrip: some View {
+        let diag = monitor.swapDiskDiagnosis
+        let mem = monitor.memory
+        let disk = monitor.disk
+        return VStack(alignment: .leading, spacing: ms(3)) {
+            HStack(spacing: ms(5)) {
+                Image.glyph(diag.diskHealth == .healthy && !diag.isHeadroomTight && !mem.isThrashing
+                            ? "checkmark.shield" : "exclamationmark.triangle")
+                    .font(.system(size: ms(9)))
+                    .foregroundStyle(diag.diskHealth == .critical ? Color.red : (diag.isHeadroomTight || mem.isThrashing ? Color.orange : Color.secondary))
+                Text(diag.headline)
+                    .font(.system(size: ms(10), weight: .semibold))
+                Spacer()
+                if mem.swapEncrypted {
+                    Chip(text: "encrypted")
+                }
+                Chip(text: mem.swapActivity.label.lowercased())
+            }
+            Text("Swap \(SystemStats.formatSize(mem.swapUsed)) / \(SystemStats.formatSize(mem.swapTotal)) · Comp \(SystemStats.formatSize(mem.compressedBytes)) · \(String(format: "%.1f", mem.swapoutsPerSec))/s swapouts · Purgeable \(SystemStats.formatSize(disk.purgeableBytes))")
+                .font(.system(size: ms(9)))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if diag.isHeadroomTight || mem.isThrashing || showDiskSwapDetails {
+                Text(diag.hint)
+                    .font(.system(size: ms(9)))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, ms(12)).padding(.vertical, ms(6))
+        .background(Color.primary.opacity(0.03))
     }
 
     private var controls: some View {

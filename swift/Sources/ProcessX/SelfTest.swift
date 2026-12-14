@@ -1074,13 +1074,102 @@ enum SelfTest {
             }
         }
 
-        print("\n[system] memory / GPU / frontmost via system APIs")
+        print("\n[system] memory / disk / swap / GPU / frontmost via system APIs")
         let mem = SystemStats.memory()
         check("physical memory read", mem.total > 0, "\(mem.total / 1_073_741_824) GB")
         check("used memory plausible", mem.used > 0 && mem.used < mem.total,
               "\(mem.used / 1_048_576) MB used, pressure=\(mem.pressure)")
+        let disk = SystemStats.disk()
+        check("disk volume total > 0", disk.totalBytes > 0, SystemStats.formatSize(disk.totalBytes))
+        check("disk available <= total", disk.availableBytes <= disk.totalBytes,
+              "\(SystemStats.formatSize(disk.availableBytes)) free, \(SystemStats.formatSize(disk.purgeableBytes)) purgeable")
         let gpu = SystemStats.gpuUtilization()
         check("GPU utilization via IOKit", gpu != nil, gpu.map { "\($0)%" } ?? "unavailable")
+
+        print("\n[disk & swap telemetry] parsing, guards, purgeable delta, rates & diagnosis")
+        let gb: UInt64 = 1_073_741_824
+
+        // Negative & zero guards
+        let guardedZero = DiskStats.from(volumePath: "/", volumeName: "", total: 0, available: -50, importantUsage: -10)
+        check("zero total disk classifies healthy (no false alarm)", guardedZero.health == .healthy)
+        check("negative available clamped to 0", guardedZero.availableBytes == 0 && guardedZero.purgeableBytes == 0)
+        check("empty volume name defaults to Macintosh HD", guardedZero.volumeName == "Macintosh HD")
+
+        let clamped = DiskStats.from(volumePath: "/System/Volumes/Data", volumeName: "Data",
+                                     total: Int64(100 * gb), available: Int64(120 * gb), importantUsage: Int64(90 * gb))
+        check("available clamped to total", clamped.availableBytes == 100 * gb)
+        check("importantUsage clamped >= available", clamped.availableForImportantUsageBytes == 100 * gb && clamped.purgeableBytes == 0)
+
+        // Purgeable delta
+        let purgeDisk = DiskStats.from(volumePath: "/System/Volumes/Data", volumeName: "Data",
+                                       total: Int64(500 * gb), available: Int64(40 * gb), importantUsage: Int64(65 * gb))
+        check("purgeable delta = important - available", purgeDisk.purgeableBytes == 25 * gb,
+              SystemStats.formatSize(purgeDisk.purgeableBytes))
+        check("used ratio plausible", abs(purgeDisk.usedRatio - 0.92) < 0.001)
+
+        // Disk health thresholds
+        check("50 GB / 500 GB (10%) is healthy",
+              DiskStats.classifyHealth(availableBytes: 50 * gb, totalBytes: 500 * gb) == .healthy)
+        check("20 GB / 250 GB (8%, <25 GB) is tight",
+              DiskStats.classifyHealth(availableBytes: 20 * gb, totalBytes: 250 * gb) == .tight)
+        check("40 GB / 500 GB (8% < 10%) is tight",
+              DiskStats.classifyHealth(availableBytes: 40 * gb, totalBytes: 500 * gb) == .tight)
+        check("8 GB / 500 GB (<10 GB) is critical",
+              DiskStats.classifyHealth(availableBytes: 8 * gb, totalBytes: 500 * gb) == .critical)
+        check("20 GB / 500 GB (4% < 5%) is critical",
+              DiskStats.classifyHealth(availableBytes: 20 * gb, totalBytes: 500 * gb) == .critical)
+
+        // vm.swapusage formatting
+        var swapMem = MemoryStats(used: 12 * gb, total: 16 * gb, compressedBytes: 3 * gb, pressure: "normal",
+                                  swapUsed: 4 * gb, swapTotal: 8 * gb, swapFree: 4 * gb, swapEncrypted: true)
+        check("swap summary formats used/total + encrypted",
+              SystemStats.formatSwapSummary(swapMem) == "4.00 GB / 8.00 GB · Encrypted",
+              SystemStats.formatSwapSummary(swapMem))
+        swapMem.swapEncrypted = false
+        check("swap summary omits encrypted when false",
+              SystemStats.formatSwapSummary(swapMem) == "4.00 GB / 8.00 GB")
+        check("zero swap summary formats 0 MB",
+              SystemStats.formatSwapSummary(MemoryStats()) == "0 MB")
+
+        // Pageout / swapout rate deltas + guards
+        let zeroElapsed = SystemStats.computeSwapRates(prevPageouts: 100, prevSwapouts: 10,
+                                                       currPageouts: 200, currSwapouts: 20, elapsedSeconds: 0)
+        check("zero elapsed yields 0 rates", zeroElapsed.pageoutsPerSec == 0 && zeroElapsed.swapoutsPerSec == 0)
+        let wrapped = SystemStats.computeSwapRates(prevPageouts: 500, prevSwapouts: 50,
+                                                   currPageouts: 100, currSwapouts: 10, elapsedSeconds: 2)
+        check("counter wrap yields 0 rates (no underflow)", wrapped.pageoutsPerSec == 0 && wrapped.swapoutsPerSec == 0)
+        let activeRates = SystemStats.computeSwapRates(prevPageouts: 100, prevSwapouts: 10,
+                                                       currPageouts: 228, currSwapouts: 18, elapsedSeconds: 2)
+        check("normal rate delta computes per-second rates",
+              abs(activeRates.pageoutsPerSec - 64.0) < 0.001 && abs(activeRates.swapoutsPerSec - 4.0) < 0.001)
+
+        // Swap-vs-Disk headroom diagnosis
+        let critDisk = DiskStats(totalBytes: 500 * gb, availableBytes: 6 * gb, availableForImportantUsageBytes: 8 * gb)
+        var thrashMem = swapMem
+        thrashMem.swapoutsPerSec = 5.0
+        let critDiag = SystemStats.diagnose(memory: thrashMem, disk: critDisk)
+        check("critical disk + thrashing diagnoses stall risk",
+              critDiag.diskHealth == .critical && critDiag.isHeadroomTight && critDiag.headline.contains("stalls"))
+
+        let tightHeadroomDisk = DiskStats(totalBytes: 500 * gb, availableBytes: 12 * gb, availableForImportantUsageBytes: 15 * gb)
+        var largeSwapMem = swapMem
+        largeSwapMem.swapUsed = 8 * gb
+        let tightDiag = SystemStats.diagnose(memory: largeSwapMem, disk: tightHeadroomDisk)
+        check("< 2x swap headroom flagged tight",
+              tightDiag.isHeadroomTight && (tightDiag.headroomRatio ?? 99) < 2.0)
+
+        let healthyDisk = DiskStats(totalBytes: 500 * gb, availableBytes: 120 * gb, availableForImportantUsageBytes: 140 * gb)
+        let coldDiag = SystemStats.diagnose(memory: swapMem, disk: healthyDisk)
+        check("healthy disk + 0/s swapouts classifies cold idle",
+              coldDiag.swapActivity == .coldIdle && !coldDiag.isHeadroomTight)
+
+        let thrashHealthyDiag = SystemStats.diagnose(memory: thrashMem, disk: healthyDisk)
+        check("healthy disk + high swapouts classifies thrashing",
+              thrashHealthyDiag.swapActivity == .thrashing && !thrashHealthyDiag.isHeadroomTight)
+
+        let cleanDiag = SystemStats.diagnose(memory: MemoryStats(used: 8 * gb, total: 16 * gb), disk: healthyDisk)
+        check("healthy disk + no swap classifies none",
+              cleanDiag.swapActivity == .none && !cleanDiag.isHeadroomTight)
 
         print("\n\(failures == 0 ? "ALL PASS" : "\(failures) FAILURE(S)")")
         exit(failures == 0 ? 0 : 1)
