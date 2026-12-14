@@ -124,6 +124,9 @@ enum DiskCleanupEngine {
         ".grok",
         "orca",
         ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
         "keychains",
         ".env",
         ".git",
@@ -134,6 +137,9 @@ enum DiskCleanupEngine {
         "documents",
         "desktop",
         "downloads",
+        "pictures",
+        "music",
+        "movies",
         "projects",
         "developer",
         "src",
@@ -173,21 +179,24 @@ enum DiskCleanupEngine {
             return false
         }
 
-        // Must live strictly inside the user's home directory
-        let homePrefix = lowerHome.hasSuffix("/") ? lowerHome : lowerHome + "/"
-        guard lowerResolved.hasPrefix(homePrefix) else {
+        let homeComps = URL(fileURLWithPath: resolvedHome).pathComponents
+        let pathComps = URL(fileURLWithPath: resolvedPath).pathComponents
+        guard pathComps.count > homeComps.count,
+              zip(homeComps, pathComps).allSatisfy({ $0.lowercased() == $1.lowercased() }) else {
             return false
         }
 
-        let relative = String(resolvedPath.dropFirst(homePrefix.count))
-        let components = relative.split(separator: "/").map(String.init)
+        let components = Array(pathComps.dropFirst(homeComps.count))
         guard !components.isEmpty else { return false }
 
-        // Never delete ~/Library or ~/Library/Caches or ~/Library/Application Support as a whole
+        // Never delete ~/Library or critical Library subtrees as a whole
         if components.count == 1 && components[0].lowercased() == "library" { return false }
-        if components.count == 2 && components[0].lowercased() == "library" {
+        if components.count >= 2 && components[0].lowercased() == "library" {
             let sub = components[1].lowercased()
-            if sub == "caches" || sub == "application support" || sub == "developer" {
+            if sub == "mail" || sub == "containers" || sub == "group containers" {
+                return false
+            }
+            if components.count == 2 && (sub == "caches" || sub == "application support" || sub == "developer") {
                 return false
             }
         }
@@ -282,8 +291,10 @@ enum DiskCleanupEngine {
         let base = URL(fileURLWithPath: (home as NSString).standardizingPath)
         return candidates.compactMap { item in
             let full = base.appendingPathComponent(item.rel).path
-            guard isPathAllowed(full, home: home) else { return nil }
-            return TargetPath(displayPath: item.display, resolvedPath: full, isIncrementalRust: item.isIncrementalRust)
+            guard !isSymlink(full) else { return nil }
+            let resolved = URL(fileURLWithPath: full).resolvingSymlinksInPath().path
+            guard isPathAllowed(resolved, home: home) else { return nil }
+            return TargetPath(displayPath: item.display, resolvedPath: resolved, isIncrementalRust: item.isIncrementalRust)
         }
     }
 
@@ -383,9 +394,10 @@ enum DiskCleanupEngine {
 
             for item in items where item.isEnabled {
                 if item.category == .dockerPrune {
-                    if isDockerDaemonResponsive() {
-                        let okBuilder = runCommand("/usr/bin/env", args: ["docker", "builder", "prune", "-f"], timeout: 30)
-                        let okImage = runCommand("/usr/bin/env", args: ["docker", "image", "prune", "-f"], timeout: 30)
+                    if let dockerBin = findExecutable(named: "docker"),
+                       isDockerDaemonResponsive() {
+                        let okBuilder = runCommand(dockerBin, args: ["builder", "prune", "-f"], timeout: 30)
+                        let okImage = runCommand(dockerBin, args: ["image", "prune", "-f"], timeout: 30)
                         if !okBuilder || !okImage {
                             errors.append("Docker prune returned non-zero exit status.")
                         }
@@ -418,7 +430,15 @@ enum DiskCleanupEngine {
 
                 if item.category == .nodeJsCaches && item.pnpmStoreExists,
                    let pnpm = findExecutable(named: "pnpm") {
-                    _ = runCommand(pnpm, args: ["store", "prune"], timeout: 25)
+                    let pnpmStorePath = URL(fileURLWithPath: home).appendingPathComponent("Library/pnpm/store").path
+                    if !isSymlink(pnpmStorePath) && isPathAllowed(pnpmStorePath, home: home) {
+                        _ = runCommand(
+                            pnpm,
+                            args: ["--store-dir", pnpmStorePath, "store", "prune"],
+                            timeout: 25,
+                            currentDirectoryURL: URL(fileURLWithPath: NSTemporaryDirectory())
+                        )
+                    }
                 }
             }
 
@@ -439,8 +459,14 @@ enum DiskCleanupEngine {
 
     // MARK: - Filesystem Helpers
 
+    private static func isSymlink(_ path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
     static func measureDirectory(atPath path: String, home: String = NSHomeDirectory()) -> (bytes: UInt64, files: Int) {
-        guard isPathAllowed(path, home: home) else { return (0, 0) }
+        guard !isSymlink(path), isPathAllowed(path, home: home) else { return (0, 0) }
         let fm = FileManager.default
         let rootURL = URL(fileURLWithPath: path)
         guard let enumerator = fm.enumerator(
@@ -469,9 +495,17 @@ enum DiskCleanupEngine {
     }
 
     private static func removeContentsSafely(atPath dirPath: String, home: String) -> (bytes: UInt64, files: Int, errors: [String]) {
-        guard isPathAllowed(dirPath, home: home) else {
+        guard !isSymlink(dirPath), isPathAllowed(dirPath, home: home) else {
             return (0, 0, ["Blocked unsafe path: \(dirPath)"])
         }
+        // Verify O_NOFOLLOW | O_DIRECTORY at the kernel level before listing/deleting
+        // so a symlink swap after scan cannot retarget the cleanup.
+        let dirFD = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard dirFD >= 0 else {
+            return (0, 0, ["Blocked symlink or non-directory: \(dirPath)"])
+        }
+        defer { Darwin.close(dirFD) }
+
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: dirPath) else {
             return (0, 0, [])
@@ -483,6 +517,10 @@ enum DiskCleanupEngine {
 
         for entry in entries {
             let childPath = (dirPath as NSString).appendingPathComponent(entry)
+            if isSymlink(childPath) {
+                errors.append("Skipped symlink: \(entry)")
+                continue
+            }
             guard isPathAllowed(childPath, home: home) else {
                 errors.append("Blocked unsafe entry: \(childPath)")
                 continue
@@ -500,6 +538,7 @@ enum DiskCleanupEngine {
     }
 
     private static func measureEntry(atPath path: String, home: String) -> (bytes: UInt64, files: Int) {
+        guard !isSymlink(path) else { return (0, 0) }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else { return (0, 0) }
         if isDir.boolValue {
@@ -538,14 +577,22 @@ enum DiskCleanupEngine {
     }
 
     static func isDockerDaemonResponsive() -> Bool {
-        guard findExecutable(named: "docker") != nil else { return false }
-        return runCommand("/usr/bin/env", args: ["docker", "info", "--format", "{{.ServerVersion}}"], timeout: 3)
+        guard let dockerBin = findExecutable(named: "docker") else { return false }
+        return runCommand(dockerBin, args: ["info", "--format", "{{.ServerVersion}}"], timeout: 3)
     }
 
-    private static func runCommand(_ executable: String, args: [String], timeout: TimeInterval) -> Bool {
+    private static func runCommand(
+        _ executable: String,
+        args: [String],
+        timeout: TimeInterval,
+        currentDirectoryURL: URL? = nil
+    ) -> Bool {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = args
+        if let currentDirectoryURL {
+            proc.currentDirectoryURL = currentDirectoryURL
+        }
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
 
@@ -558,6 +605,10 @@ enum DiskCleanupEngine {
         }
         if done.wait(timeout: .now() + timeout) == .timedOut {
             proc.terminate()
+            if done.wait(timeout: .now() + 0.25) == .timedOut {
+                _ = kill(proc.processIdentifier, SIGKILL)
+                _ = done.wait(timeout: .now() + 0.25)
+            }
             return false
         }
         return proc.terminationStatus == 0

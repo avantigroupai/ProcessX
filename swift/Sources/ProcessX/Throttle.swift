@@ -11,6 +11,30 @@ struct ThrottleRecord: Codable {
     let name: String
     let origin: ThrottleOrigin
     let at: Date
+    let startedAtSec: UInt64
+    let startedAtUsec: UInt64
+
+    init(pid: pid_t, path: String, name: String, origin: ThrottleOrigin, at: Date,
+         startedAtSec: UInt64 = 0, startedAtUsec: UInt64 = 0) {
+        self.pid = pid; self.path = path; self.name = name
+        self.origin = origin; self.at = at
+        self.startedAtSec = startedAtSec; self.startedAtUsec = startedAtUsec
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case pid, path, name, origin, at, startedAtSec, startedAtUsec
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pid = try c.decode(pid_t.self, forKey: .pid)
+        path = try c.decode(String.self, forKey: .path)
+        name = try c.decode(String.self, forKey: .name)
+        origin = try c.decode(ThrottleOrigin.self, forKey: .origin)
+        at = try c.decode(Date.self, forKey: .at)
+        startedAtSec = try c.decodeIfPresent(UInt64.self, forKey: .startedAtSec) ?? 0
+        startedAtUsec = try c.decodeIfPresent(UInt64.self, forKey: .startedAtUsec) ?? 0
+    }
 }
 
 /// Moves processes in/out of the Darwin background band.
@@ -77,7 +101,8 @@ final class ThrottleStore {
     func reconcile(live: [pid_t: ProcSample], now: Date = Date()) {
         var changed = false
         for (pid, rec) in records {
-            guard let p = live[pid], p.path == rec.path else {
+            guard let p = live[pid], p.path == rec.path,
+                  (rec.startedAtSec == 0 || (p.startedAt == rec.startedAtSec && p.startedAtUsec == rec.startedAtUsec)) else {
                 records.removeValue(forKey: pid)
                 changed = true
                 continue

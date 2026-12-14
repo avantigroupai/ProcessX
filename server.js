@@ -18,7 +18,7 @@ const { loadState, flushState, config, saveState } = require('./lib/state');
 const { getSnapshot, NCPU } = require('./lib/sample');
 const { buildModel, groupIsFront, procLabel, cliTitle } = require('./lib/model');
 const {
-  actionEligible, applyBackground, restorePids, groupPids, quickfast,
+  actionEligible, isSameComm, applyBackground, restorePids, groupPids, quickfast,
   syncAutoTimer, stopAutoTimer, withActionLock, takeRateToken,
 } = require('./lib/actions');
 const {
@@ -145,5 +145,6 @@ if (require.main === module) {
     cliTitle,
     MEDIA_SAFE,
     actionEligible,
+    isSameComm,
   };
 }

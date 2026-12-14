@@ -681,7 +681,18 @@ enum SelfTest {
 
             let guard1 = Process()
             guard1.executableURL = Bundle.main.executableURL
-            guard1.arguments = ["--cap-guardian", String(doomed.processIdentifier), tmpCaps.path]
+            let doomedInfo = processBSDInfo(of: doomed.processIdentifier)
+            let dSec = doomedInfo.map { UInt64($0.pbi_start_tvsec) } ?? 0
+            let dUsec = doomedInfo.map { UInt64($0.pbi_start_tvusec) } ?? 0
+            check("isSameProcess matches real child start time",
+                  isSameProcess(orphan.processIdentifier, path: path,
+                                startedAtSec: UInt64(processBSDInfo(of: orphan.processIdentifier)?.pbi_start_tvsec ?? 0),
+                                startedAtUsec: UInt64(processBSDInfo(of: orphan.processIdentifier)?.pbi_start_tvusec ?? 0)))
+            check("isSameProcess rejects mismatched start time (PID reuse)",
+                  !isSameProcess(orphan.processIdentifier, path: path,
+                                 startedAtSec: UInt64(processBSDInfo(of: orphan.processIdentifier)?.pbi_start_tvsec ?? 1),
+                                 startedAtUsec: 999_999_999))
+            guard1.arguments = ["--cap-guardian", String(doomed.processIdentifier), tmpCaps.path, String(dSec), String(dUsec)]
             guard1.standardOutput = FileHandle.nullDevice
             guard1.standardError = FileHandle.nullDevice
             try guard1.run()
@@ -1194,6 +1205,12 @@ enum SelfTest {
             "\(fakeHome)/Documents/report.pdf",
             "\(fakeHome)/Desktop",
             "\(fakeHome)/.ssh/id_ed25519",
+            "\(fakeHome)/.aws/credentials",
+            "\(fakeHome)/.gnupg/secring.gpg",
+            "\(fakeHome)/.kube/config",
+            "\(fakeHome)/Pictures/photo.jpg",
+            "\(fakeHome)/Library/Mail/V10",
+            "\(fakeHome)/Library/Containers/com.apple.Safari",
             "\(fakeHome)/Library/Keychains/login.keychain-db",
             "\(fakeHome)/Projects/ProcessX/node_modules",
             "\(fakeHome)/.cache/.env",
@@ -1226,6 +1243,24 @@ enum SelfTest {
               DiskCleanupEngine.Category.homebrewDevCaches.isOptInByDefault
               && DiskCleanupEngine.Category.dockerPrune.isOptInByDefault
               && !DiskCleanupEngine.Category.cargoCaches.isOptInByDefault)
+
+        // Symlink-escape & O_NOFOLLOW regression test on a real temporary home tree
+        let symHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("px-symtest-\(getpid())", isDirectory: true)
+        let symDocs = symHome.appendingPathComponent("Documents", isDirectory: true)
+        let symSecret = symDocs.appendingPathComponent("secret.txt")
+        let symNpm = symHome.appendingPathComponent(".npm", isDirectory: true)
+        let symCacache = symNpm.appendingPathComponent("_cacache")
+        try? FileManager.default.createDirectory(at: symDocs, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: symNpm, withIntermediateDirectories: true)
+        try? Data("do-not-delete".utf8).write(to: symSecret)
+        try? FileManager.default.createSymbolicLink(at: symCacache, withDestinationURL: symDocs)
+        let symTargets = DiskCleanupEngine.targetPaths(for: .nodeJsCaches, home: symHome.path, activeBuilds: idleBuilds)
+        check("symlinked cache root is excluded from targetPaths",
+              !symTargets.contains(where: { $0.resolvedPath.contains("_cacache") }))
+        check("symlink target file remains untouched",
+              FileManager.default.fileExists(atPath: symSecret.path))
+        try? FileManager.default.removeItem(at: symHome)
 
         print("\n[integrations] DiskX & ASYS resolution + dev-scan JSON parser")
         let sampleAsysJSON = """

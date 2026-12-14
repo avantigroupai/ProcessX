@@ -18,6 +18,7 @@ struct ProcSample {
     /// them, and a browser that churns renderers all day will reuse one. pid +
     /// start time is the pair that actually names a process.
     var startedAt: UInt64 = 0
+    var startedAtUsec: UInt64 = 0
     var groupKey: String = ""
     /// % of a GPU sample window this process's threads used, as last reported
     /// by the privileged GPU helper. 0 unless GPU tracking is turned on and
@@ -114,7 +115,8 @@ final class Sampler {
                 priority: info.ptinfo.pti_priority,
                 cpuPct: pct,
                 isStopped: info.pbsd.pbi_status == Self.stoppedStatus,
-                startedAt: UInt64(info.pbsd.pbi_start_tvsec)
+                startedAt: UInt64(info.pbsd.pbi_start_tvsec),
+                startedAtUsec: UInt64(info.pbsd.pbi_start_tvusec)
             ))
         }
 

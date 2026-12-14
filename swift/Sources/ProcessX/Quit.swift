@@ -35,10 +35,16 @@ enum Quit {
     /// there is no Restore afterwards — so the executable path is re-read
     /// immediately before signalling and must still match.
     @discardableResult
-    static func send(pid: pid_t, path: String, mode: Mode) -> String? {
+    static func send(pid: pid_t, path: String,
+                     startedAtSec: UInt64 = 0, startedAtUsec: UInt64 = 0,
+                     mode: Mode) -> String? {
         guard pid > 0, pid != getpid() else { return "that's ProcessX itself" }
         guard let live = executablePath(of: pid) else { return "it has already exited" }
-        guard live == path else { return "it exited; that process id now belongs to something else" }
+        guard isSameProcess(pid, path: path, startedAtSec: startedAtSec, startedAtUsec: startedAtUsec) else {
+            return live == path
+                ? "it exited; that process id was reused by a new instance"
+                : "it exited; that process id now belongs to something else"
+        }
 
         // A suspended process never runs, so it can neither see a SIGTERM nor
         // answer a quit request — asking a capped app to quit would look like the

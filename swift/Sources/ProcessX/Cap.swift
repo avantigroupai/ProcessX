@@ -1,13 +1,36 @@
 import Darwin
 import Foundation
+import ProcessXShims
 
 // MARK: - records
 
-/// One process under a cap. The path is the identity guard: a recycled pid must
-/// never be resumed — or worse, suspended — on the strength of the number alone.
+/// One process under a cap. Path + kernel start time (sec, usec) is the
+/// identity guard: a recycled pid must never be resumed — or worse, suspended —
+/// on the strength of the number alone.
 struct CapTarget: Codable, Equatable {
     let pid: pid_t
     let path: String
+    let startedAtSec: UInt64
+    let startedAtUsec: UInt64
+
+    init(pid: pid_t, path: String, startedAtSec: UInt64 = 0, startedAtUsec: UInt64 = 0) {
+        self.pid = pid
+        self.path = path
+        self.startedAtSec = startedAtSec
+        self.startedAtUsec = startedAtUsec
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case pid, path, startedAtSec, startedAtUsec
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pid = try c.decode(pid_t.self, forKey: .pid)
+        path = try c.decode(String.self, forKey: .path)
+        startedAtSec = try c.decodeIfPresent(UInt64.self, forKey: .startedAtSec) ?? 0
+        startedAtUsec = try c.decodeIfPresent(UInt64.self, forKey: .startedAtUsec) ?? 0
+    }
 }
 
 /// A cap applies to a whole `ProcGroup`, not a pid: an app is its helpers, and
@@ -89,96 +112,104 @@ func executablePath(of pid: pid_t) -> String? {
     return String(cString: buf)
 }
 
+/// Lightweight BSD process info (`PROC_PIDTBSDINFO`) for start-time & status checks.
+func processBSDInfo(of pid: pid_t) -> proc_bsdinfo? {
+    var info = proc_bsdinfo()
+    let n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
+    guard n == Int32(MemoryLayout<proc_bsdinfo>.size) else { return nil }
+    return info
+}
+
+/// Verifies that `pid` still refers to the same executable and (when non-zero)
+/// the same kernel start time `(pbi_start_tvsec, pbi_start_tvusec)`.
+func isSameProcess(_ pid: pid_t, path: String, startedAtSec: UInt64 = 0, startedAtUsec: UInt64 = 0) -> Bool {
+    guard pid > 0, executablePath(of: pid) == path else { return false }
+    if startedAtSec > 0 {
+        guard let info = processBSDInfo(of: pid) else { return false }
+        guard UInt64(info.pbi_start_tvsec) == startedAtSec &&
+              UInt64(info.pbi_start_tvusec) == startedAtUsec else { return false }
+    }
+    return true
+}
+
 // MARK: - emergency resume
 
 /// The last line of defence, and the reason a cap is safe to ship.
 ///
-/// A process we SIGSTOP stays stopped forever if we die before the matching
-/// SIGCONT. Signal handlers can't allocate, take locks, or call Swift runtime
-/// entry points — so the pid list lives in a fixed C buffer that the handler only
-/// reads, and the handler only calls `kill(2)`, which is async-signal-safe.
-///
-/// This covers crashes we can catch (SIGSEGV, SIGABRT, …). SIGKILL and a kernel
-/// panic can't be caught by anyone; `CapGuardian` covers those.
+/// Backed by `ProcessXShims` (`CapEmergencyShim.c`): double-buffered C arrays
+/// published with C11 release/acquire atomics and a pure-C `sigaction` handler
+/// that only calls `kill(2)` and restores `errno`. Zero Swift runtime calls
+/// inside signal context.
 enum CapEmergency {
-    private static let capacity = 1024
-    private nonisolated(unsafe) static let buffer =
-        UnsafeMutablePointer<pid_t>.allocate(capacity: capacity)
-    /// Written only by the cap queue, read by signal handlers. `sig_atomic_t` is
-    /// exactly the type the C standard promises is safe to touch from a handler.
-    private nonisolated(unsafe) static var liveCount: sig_atomic_t = 0
-
-    /// Publish the current set of suspendable pids. Called on every cap change.
     static func set(_ pids: [pid_t]) {
-        let n = min(pids.count, capacity)
-        for i in 0..<n { buffer[i] = pids[i] }
-        liveCount = sig_atomic_t(n)
-    }
-
-    /// Async-signal-safe: reads a plain buffer and calls kill(2). Nothing else.
-    static func resumeAll() {
-        let n = Int(liveCount)
-        for i in 0..<n { _ = kill(buffer[i], SIGCONT) }
-    }
-
-    /// Catch every fatal signal we're allowed to catch, resume, then die the way
-    /// we were going to anyway (re-raise with the default handler so a crash is
-    /// still a crash and still writes a report).
-    static func install() {
-        let fatal: [Int32] = [SIGTERM, SIGINT, SIGHUP, SIGQUIT,
-                              SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP, SIGSYS]
-        for sig in fatal {
-            signal(sig) { s in
-                CapEmergency.resumeAll()
-                signal(s, SIG_DFL)
-                raise(s)
-            }
+        pids.withUnsafeBufferPointer { buf in
+            px_cap_emergency_set(buf.baseAddress, buf.count)
         }
-        atexit { CapEmergency.resumeAll() }
+    }
+
+    static func resumeAll() {
+        px_cap_emergency_resume_all()
+    }
+
+    static func install() {
+        px_cap_emergency_install()
     }
 }
 
 // MARK: - guardian
 
-/// `ProcessX --cap-guardian <parent-pid> <caps.json>` — a second copy of this
-/// binary that does nothing but outlive a SIGKILL.
-///
-/// It waits for the parent to disappear, then SIGCONTs everything the parent had
-/// suspended. Without it, `kill -9 ProcessX` at the wrong millisecond leaves a
-/// capped app frozen with no way back except a reboot or a manual `kill -CONT`.
+/// `ProcessX --cap-guardian <parent-pid> <caps.json> [<start-sec> <start-usec>]`
+/// — a second copy of this binary that does nothing but outlive a SIGKILL.
 enum CapGuardian {
-    static func run(parent: pid_t, listPath: String) -> Never {
-        // The path is passed explicitly rather than recomputed: the parent owns
-        // which file is authoritative, and a guardian reading a different one
-        // resumes nothing.
-        CapPersistence.url = URL(fileURLWithPath: listPath)
+    private static let zombieStatus: UInt32 = 5 // SZOMB from <sys/proc.h>
 
-        // Leave the parent's process group and session, or a group-wide kill
-        // (Ctrl-C in a terminal, a crash reaper) takes the guardian down with the
-        // very process it exists to survive.
+    static func run(parent: pid_t, listPath: String,
+                    parentStartSec: UInt64 = 0, parentStartUsec: UInt64 = 0) -> Never {
+        CapPersistence.url = URL(fileURLWithPath: listPath)
         _ = setsid()
 
+        var waitedViaKqueue = false
         let kq = kqueue()
         if kq >= 0 {
+            defer { close(kq) }
             var ev = kevent(ident: UInt(parent), filter: Int16(EVFILT_PROC),
                             flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT),
                             fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
-            // Registration fails with ESRCH if the parent is already gone — which
-            // is not an error here, it's the signal to act now.
             if kevent(kq, &ev, 1, nil, 0, nil) == 0 {
                 var out = kevent()
-                _ = kevent(kq, nil, 0, &out, 1, nil)   // blocks until the parent exits
+                while true {
+                    let rc = kevent(kq, nil, 0, &out, 1, nil)
+                    if rc >= 0 {
+                        waitedViaKqueue = true
+                        break
+                    }
+                    if errno != EINTR { break }
+                }
+            } else if errno == ESRCH {
+                waitedViaKqueue = true
             }
         }
-        // Belt and braces: confirm by polling, which is also the fallback path if
-        // kqueue was unavailable.
-        while kill(parent, 0) == 0 { usleep(500_000) }
+
+        // Only poll if kqueue itself was unavailable or failed unexpectedly;
+        // never poll `kill(pid, 0)` after `NOTE_EXIT` (zombies or recycled PIDs).
+        if !waitedViaKqueue {
+            while let info = processBSDInfo(of: parent), info.pbi_status != zombieStatus {
+                if parentStartSec > 0,
+                   UInt64(info.pbi_start_tvsec) != parentStartSec ||
+                   UInt64(info.pbi_start_tvusec) != parentStartUsec {
+                    break
+                }
+                usleep(250_000)
+            }
+        }
 
         var resumed = 0
         for record in CapPersistence.read() {
             for t in record.targets {
-                // Identity guard: never signal a pid that now belongs to someone else.
-                guard executablePath(of: t.pid) == t.path else { continue }
+                guard isSameProcess(t.pid, path: t.path,
+                                    startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) else {
+                    continue
+                }
                 if kill(t.pid, SIGCONT) == 0 { resumed += 1 }
             }
         }
@@ -206,6 +237,9 @@ private final class LiveCap {
     let at: Date
     /// Bumped to invalidate scheduled continuations when a cap is replaced.
     var gen: Int
+    /// PIDs that *we* actually sent SIGSTOP to, so we never SIGCONT a process
+    /// that was already stopped by another tool (e.g. a debugger).
+    var stoppedByUs: Set<pid_t> = []
 
     init(key: String, name: String, percent: Double, targets: [CapTarget], gen: Int, at: Date = Date()) {
         self.key = key; self.name = name; self.percent = percent
@@ -306,10 +340,14 @@ final class Capper: @unchecked Sendable {
             guard let c = self.caps[key], c.paused != paused else { return }
             c.paused = paused
             if paused {
-                // Unconditional, like clearLocked: a pending suspend continuation
+                // Unconditional for PIDs we stopped: a pending suspend continuation
                 // may already be queued, and `step` stops honouring the duty cycle
                 // from its next run — this makes the release immediate.
-                for t in c.targets { _ = kill(t.pid, SIGCONT) }
+                for t in c.targets where c.stoppedByUs.contains(t.pid)
+                    && isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) {
+                    _ = kill(t.pid, SIGCONT)
+                }
+                c.stoppedByUs.removeAll()
                 c.running = true
             }
             // Either way the controller restarts from a clean slate: the CPU
@@ -363,9 +401,11 @@ final class Capper: @unchecked Sendable {
     private func clearLocked(_ key: String) {
         guard let c = caps.removeValue(forKey: key) else { return }
         c.gen = -1                                   // strands any pending continuation
-        // Unconditional, not `if !c.running`: a SIGCONT to a running process is a
-        // no-op, whereas a missed one is a frozen app.
-        for t in c.targets { _ = kill(t.pid, SIGCONT) }
+        for t in c.targets where (!c.running || c.stoppedByUs.contains(t.pid))
+            && isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) {
+            _ = kill(t.pid, SIGCONT)
+        }
+        c.stoppedByUs.removeAll()
         persist()
         if caps.isEmpty { stopGuardian() }
         Audit.log("UNCAP    key=\(c.key) name=\(c.name)")
@@ -375,9 +415,25 @@ final class Capper: @unchecked Sendable {
     /// during the stopped phase would otherwise never be resumed by anyone.
     private func retarget(_ c: LiveCap, to fresh: [CapTarget]) {
         let keep = Set(fresh.map(\.pid))
-        for t in c.targets where !keep.contains(t.pid) { _ = kill(t.pid, SIGCONT) }
-        // A new helper joining mid-period simply runs until the next stop edge.
-        if !c.running { for t in fresh where !c.targets.contains(t) { _ = kill(t.pid, SIGSTOP) } }
+        let existing = Set(c.targets.map(\.pid))
+        for t in c.targets where !keep.contains(t.pid) {
+            if c.stoppedByUs.remove(t.pid) != nil,
+               isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) {
+                _ = kill(t.pid, SIGCONT)
+            }
+        }
+        var addedNew = false
+        for t in fresh where !existing.contains(t.pid) {
+            addedNew = true
+            if !c.running,
+               isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec),
+               processBSDInfo(of: t.pid)?.pbi_status != Sampler.stoppedStatus {
+                if kill(t.pid, SIGSTOP) == 0 { c.stoppedByUs.insert(t.pid) }
+            }
+        }
+        // A newly joined helper brings its lifetime CPU ticks; reset the baseline
+        // so the next period does not mistake that jump for a 10000% CPU burst.
+        if addedNew { c.lastStamp = 0 }
         c.targets = fresh
     }
 
@@ -389,13 +445,29 @@ final class Capper: @unchecked Sendable {
 
     private func suspend(_ c: LiveCap) {
         guard c.running else { return }
-        for t in c.targets { _ = kill(t.pid, SIGSTOP) }
+        for t in c.targets {
+            guard isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) else {
+                continue
+            }
+            if !c.stoppedByUs.contains(t.pid),
+               processBSDInfo(of: t.pid)?.pbi_status == Sampler.stoppedStatus {
+                continue // already stopped by something else (e.g. lldb)
+            }
+            if kill(t.pid, SIGSTOP) == 0 {
+                c.stoppedByUs.insert(t.pid)
+            }
+        }
         c.running = false
     }
 
     private func resume(_ c: LiveCap) {
         guard !c.running else { return }
-        for t in c.targets { _ = kill(t.pid, SIGCONT) }
+        for t in c.targets where c.stoppedByUs.contains(t.pid) {
+            if isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) {
+                _ = kill(t.pid, SIGCONT)
+            }
+        }
+        c.stoppedByUs.removeAll()
         c.running = true
     }
 
@@ -403,9 +475,12 @@ final class Capper: @unchecked Sendable {
     private func step(key: String, gen: Int) {
         guard let c = caps[key], c.gen == gen else { return }
 
+        if guardian == nil || !(guardian?.isRunning ?? false) {
+            ensureGuardian()
+        }
+
         c.targets.removeAll { t in
-            if kill(t.pid, 0) == 0 { return false }
-            return errno == ESRCH                     // gone, not merely unsignalable
+            !isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec)
         }
         guard !c.targets.isEmpty else {
             caps.removeValue(forKey: key)
@@ -483,7 +558,10 @@ final class Capper: @unchecked Sendable {
         else { return }
         let p = Process()
         p.executableURL = exe
-        p.arguments = ["--cap-guardian", String(getpid()), CapPersistence.url.path]
+        let selfInfo = processBSDInfo(of: getpid())
+        let startSec = selfInfo.map { String($0.pbi_start_tvsec) } ?? "0"
+        let startUsec = selfInfo.map { String($0.pbi_start_tvusec) } ?? "0"
+        p.arguments = ["--cap-guardian", String(getpid()), CapPersistence.url.path, startSec, startUsec]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         do {
@@ -515,7 +593,9 @@ final class Capper: @unchecked Sendable {
         guard !stale.isEmpty else { return }
         var resumed = 0
         for record in stale {
-            for t in record.targets where executablePath(of: t.pid) == t.path {
+            for t in record.targets where isSameProcess(t.pid, path: t.path,
+                                                       startedAtSec: t.startedAtSec,
+                                                       startedAtUsec: t.startedAtUsec) {
                 if kill(t.pid, SIGCONT) == 0 { resumed += 1 }
             }
         }

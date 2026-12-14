@@ -487,7 +487,8 @@ final class Monitor: ObservableObject {
                 continue
             }
             let display = Grouping.appName(of: p.path) ?? p.name
-            store.add(ThrottleRecord(pid: pid, path: p.path, name: display, origin: origin, at: Date()))
+            store.add(ThrottleRecord(pid: pid, path: p.path, name: display, origin: origin, at: Date(),
+                                     startedAtSec: p.startedAt, startedAtUsec: p.startedAtUsec))
             applied.append(pid)
             names.append(display)
         }
@@ -504,7 +505,8 @@ final class Monitor: ObservableObject {
         for pid in pids {
             guard let rec = store.record(pid) else { continue }
             // Identity guard: never lift a throttle off a recycled pid.
-            if let p = model.byPID[pid], p.path == rec.path {
+            if let p = model.byPID[pid], p.path == rec.path,
+               (rec.startedAtSec == 0 || (p.startedAt == rec.startedAtSec && p.startedAtUsec == rec.startedAtUsec)) {
                 _ = Throttle.setBackground(pid, false)
                 n += 1
             }
@@ -600,7 +602,7 @@ final class Monitor: ObservableObject {
                 Policy.capIneligibleReason($0, myUID: myUID, selfPID: selfPID,
                                            alreadyCapped: ours.contains($0.pid)) == nil
             }
-            .map { CapTarget(pid: $0.pid, path: $0.path) }
+            .map { CapTarget(pid: $0.pid, path: $0.path, startedAtSec: $0.startedAt, startedAtUsec: $0.startedAtUsec) }
     }
 
     func setCap(_ g: ProcGroup, percent: Double) {
@@ -794,7 +796,9 @@ final class Monitor: ObservableObject {
         var sent = 0
         var refusals: [String] = []
         for p in targets {
-            if let why = Quit.send(pid: p.pid, path: p.path, mode: mode) { refusals.append(why) }
+            if let why = Quit.send(pid: p.pid, path: p.path,
+                                   startedAtSec: p.startedAt, startedAtUsec: p.startedAtUsec,
+                                   mode: mode) { refusals.append(why) }
             else { sent += 1 }
         }
 

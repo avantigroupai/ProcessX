@@ -27,7 +27,10 @@ struct ProcessXApp: App {
         // before any NSApplication exists — it is not a second UI.
         if let i = args.firstIndex(of: "--cap-guardian"), i + 2 < args.count,
            let parent = pid_t(args[i + 1]) {
-            CapGuardian.run(parent: parent, listPath: args[i + 2])
+            let startSec = (i + 3 < args.count) ? (UInt64(args[i + 3]) ?? 0) : 0
+            let startUsec = (i + 4 < args.count) ? (UInt64(args[i + 4]) ?? 0) : 0
+            CapGuardian.run(parent: parent, listPath: args[i + 2],
+                            parentStartSec: startSec, parentStartUsec: startUsec)
         }
         if args.contains("--selftest") { MainActor.assumeIsolated { SelfTest.run() } }
         // Headless cost breakdown of a sampling tick — no window, no view layer,

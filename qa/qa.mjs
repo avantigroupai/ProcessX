@@ -268,8 +268,8 @@ async function suiteFuzz() {
   await req('POST', '/api/quickfast', { headers: sameOrigin, body: { dry: true } });
   const after = (await req('GET', '/api/snapshot?f=1')).json.slowed.length;
   eq(after, before, 'quickfast dry-run does not change slowed count');
-  // PID list is capped (DoS guard) — 250 junk pids must not hang or apply
-  const flood = Array.from({ length: 250 }, (_, i) => 50_000 + i);
+  // PID list is capped (DoS guard) — 250 non-existent pids (> PID_MAX) must not hang or apply
+  const flood = Array.from({ length: 250 }, (_, i) => 100_000_000 + i);
   const tFlood = process.hrtime.bigint();
   const rFlood = await req('POST', '/api/deprioritize', { headers: sameOrigin, body: { pids: flood } });
   const floodMs = Number(process.hrtime.bigint() - tFlood) / 1e6;
@@ -427,6 +427,9 @@ async function suiteUnit() {
   let looped = false;
   try { buildModel(cyclic, new Map(), null); } catch { looped = true; }
   check(!looped, 'buildModel survives a cyclic ppid table');
+  check(typeof mod.isSameComm === 'function', 'exports isSameComm');
+  eq(mod.isSameComm('/bin/zsh', '-zsh'), true, 'isSameComm matches login shell basename');
+  eq(mod.isSameComm('/bin/zsh', '/bin/sh'), false, 'isSameComm rejects substring mismatch (/bin/sh vs /bin/zsh)');
 }
 
 // ---- WCAG contrast, computed straight from the CSS tokens (no browser) -------
