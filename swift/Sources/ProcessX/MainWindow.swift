@@ -39,6 +39,7 @@ enum AppInfo {
 
 struct MainWindow: View {
     @ObservedObject var monitor: Monitor
+    @State private var showDiskSwapInspector = false
 
     private var theme: AppTheme { monitor.theme }
 
@@ -171,9 +172,25 @@ struct MainWindow: View {
                       foot: monitor.memory.pressure == "normal"
                         ? "of \(fmtBytes(monitor.memory.total))"
                         : "pressure \(monitor.memory.pressure)",
-                      alert: monitor.memory.pressure != "normal",
+                      alert: monitor.memory.pressure != "normal" || monitor.memory.isThrashing,
                       history: [],
+                      subline: memSubline,
+                      infoAction: { showDiskSwapInspector.toggle() },
                       action: { monitor.setSort(.memory) }, isActive: monitor.sort == .memory)
+            GaugeCard(theme: theme, icon: "internaldrive", label: "Disk",
+                      progress: monitor.disk.usedRatio,
+                      big: diskFreeNumber, unit: diskFreeUnit,
+                      foot: diskFoot,
+                      alert: monitor.disk.health != .healthy || monitor.swapDiskDiagnosis.isHeadroomTight,
+                      history: [],
+                      subline: diskSubline,
+                      action: { showDiskSwapInspector.toggle() }, isActive: showDiskSwapInspector)
+                .popover(isPresented: $showDiskSwapInspector, arrowEdge: .bottom) {
+                    SwapDiskInspector(monitor: monitor, theme: theme) {
+                        monitor.setSort(.memory)
+                        showDiskSwapInspector = false
+                    }
+                }
             CountCard(theme: theme, icon: "tortoise", label: "Slowed down",
                       count: monitor.throttled.count,
                       foot: tamedFoot,
@@ -198,6 +215,40 @@ struct MainWindow: View {
         return String(format: g >= 10 ? "%.0f" : "%.1f", g)
     }
     private var memUnit: String { "GB" }
+
+    private var memSubline: String {
+        let swap = monitor.memory.swapUsed > 0
+            ? "Swap \(SystemStats.formatSize(monitor.memory.swapUsed))"
+            : "No swap"
+        let comp = "Comp \(SystemStats.formatSize(monitor.memory.compressedBytes))"
+        return "\(swap) · \(comp)"
+    }
+
+    private var diskFreeNumber: String {
+        let tb = Double(monitor.disk.availableBytes) / 1_099_511_627_776
+        if tb >= 1 { return String(format: "%.2f", tb) }
+        let gb = Double(monitor.disk.availableBytes) / 1_073_741_824
+        if gb >= 1 { return String(format: gb >= 10 ? "%.0f" : "%.1f", gb) }
+        return "\(monitor.disk.availableBytes / 1_048_576)"
+    }
+
+    private var diskFreeUnit: String {
+        if monitor.disk.availableBytes >= 1_099_511_627_776 { return "TB" }
+        if monitor.disk.availableBytes >= 1_073_741_824 { return "GB" }
+        return "MB"
+    }
+
+    private var diskSubline: String {
+        if monitor.disk.purgeableBytes >= 1_073_741_824 {
+            return "free · +\(SystemStats.formatSize(monitor.disk.purgeableBytes)) purgeable"
+        }
+        return "free of \(SystemStats.formatSize(monitor.disk.totalBytes))"
+    }
+
+    private var diskFoot: String {
+        let usedPct = Int((monitor.disk.usedRatio * 100).rounded())
+        return "\(monitor.disk.health.label) · \(usedPct)% used"
+    }
 
     // MARK: controls
 
@@ -455,6 +506,8 @@ private struct GaugeCard: View {
     var foot: String
     var alert: Bool = false
     var history: [Double]
+    var subline: String? = nil
+    var infoAction: (() -> Void)? = nil
     /// Clicking the card drives the table below (sort by this column). nil
     /// leaves the card inert — plain display, no button chrome.
     var action: (() -> Void)?
@@ -493,6 +546,13 @@ private struct GaugeCard: View {
                 glyph(icon, UI.caption).foregroundStyle(.secondary)
                 Text(label).font(.system(size: UI.caption, weight: .medium)).foregroundStyle(.secondary)
                 Spacer()
+                if let infoAction {
+                    Button(action: infoAction) {
+                        glyph("info.circle", UI.caption).foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Inspect Disk, Swap & VM Pressure diagnostics")
+                }
                 if alert { glyph("exclamationmark.triangle.fill", UI.caption).foregroundStyle(.orange) }
             }
             ZStack {
@@ -513,6 +573,12 @@ private struct GaugeCard: View {
             Group {
                 if history.count > 1 {
                     Sparkline(values: history, color: severity)
+                } else if let subline {
+                    Text(subline)
+                        .font(.system(size: UI.chip))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 } else {
                     Color.clear
                 }
@@ -1550,6 +1616,128 @@ private struct Pill: View {
         case .green: return AnyShapeStyle(Color.green.opacity(0.16))
         case .neutral: return AnyShapeStyle(.quaternary)
         case .warn: return AnyShapeStyle(Color.orange.opacity(0.18))
+        }
+    }
+}
+
+private struct SwapDiskInspector: View {
+    @ObservedObject var monitor: Monitor
+    var theme: AppTheme
+    var onSortByMemory: () -> Void
+
+    private var mem: MemoryStats { monitor.memory }
+    private var disk: DiskStats { monitor.disk }
+    private var diag: SwapDiskDiagnosis { monitor.swapDiskDiagnosis }
+
+    private var healthTone: Tone {
+        switch diag.diskHealth {
+        case .healthy:  return diag.isHeadroomTight ? .warn : .green
+        case .tight:    return .warn
+        case .critical: return .warn
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                glyph("internaldrive", 15).foregroundStyle(.secondary)
+                Text("Disk, Swap & VM Diagnostics")
+                    .font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Pill(text: diag.diskHealth.label, tone: healthTone, accent: theme.accent)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(diag.headline)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(diag.diskHealth == .critical ? .red : .primary)
+                Text(diag.detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(diag.hint)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(theme.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("VOLUME · \(disk.volumeName.uppercased()) (\(disk.volumePath))")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                metricRow("Free (Immediate)", SystemStats.formatSize(disk.availableBytes))
+                metricRow("Purgeable Delta", SystemStats.formatSize(disk.purgeableBytes))
+                metricRow("Important-Usage Free", SystemStats.formatSize(disk.availableForImportantUsageBytes))
+                metricRow("Total Capacity", "\(SystemStats.formatSize(disk.totalBytes)) (\(Int((disk.usedRatio * 100).rounded()))% used)")
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("SWAP & VM PRESSURE")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                    if mem.swapEncrypted {
+                        Pill(text: "Encrypted", tone: .neutral, accent: theme.accent)
+                    }
+                    Pill(text: mem.swapActivity.label,
+                         tone: mem.isThrashing ? .warn : .neutral,
+                         accent: theme.accent)
+                }
+                metricRow("Swap Used / Total", SystemStats.formatSwapSummary(mem))
+                metricRow("Compressed Memory", SystemStats.formatSize(mem.compressedBytes))
+                metricRow("Memory Pressure", mem.pressure.capitalized)
+                metricRow("Pageouts / Swapouts",
+                          String(format: "%.1f/s · %.1f/s", mem.pageoutsPerSec, mem.swapoutsPerSec))
+                if let ratio = diag.headroomRatio {
+                    metricRow("Swap Headroom", String(format: "%.1f× swap free", ratio))
+                }
+            }
+
+            let topMem = monitor.topMemoryGroups(limit: 3)
+            if !topMem.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("TOP MEMORY CONSUMERS")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                        Button("Sort by Memory") { onSortByMemory() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.accent)
+                    }
+                    ForEach(topMem) { g in
+                        HStack {
+                            Text(g.name)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(fmtBytes(g.mem))
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 410)
+    }
+
+    private func metricRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label).font(.system(size: 12)).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).font(.system(size: 12, weight: .medium)).monospacedDigit()
         }
     }
 }
