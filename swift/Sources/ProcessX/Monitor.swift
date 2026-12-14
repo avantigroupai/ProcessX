@@ -37,6 +37,7 @@ final class Monitor: ObservableObject {
     @Published private(set) var gpu: Int?
     @Published private(set) var memory = MemoryStats()
     @Published private(set) var disk = DiskStats()
+    @Published var showDiskCleanupSheet: Bool = false
     private(set) var throttled: [ThrottleRecord] = []
     /// Groups currently held under a hard CPU cap (suspend/resume duty cycle).
     private(set) var caps: [CapRecord] = []
@@ -379,6 +380,13 @@ final class Monitor: ObservableObject {
 
     func topMemoryGroups(limit: Int = 3) -> [ProcGroup] {
         Array(model.groups.sorted { $0.mem > $1.mem }.prefix(limit))
+    }
+
+    func refreshDiskNow() {
+        let fresh = SystemStats.disk()
+        cachedDisk = fresh
+        lastDiskSampleAt = Date()
+        disk = fresh
     }
 
     // MARK: - sampling
