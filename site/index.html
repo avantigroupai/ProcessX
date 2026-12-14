@@ -46,11 +46,11 @@
       "processorRequirements": "Apple Silicon or Intel",
       "description": "Free, open-source macOS process explorer and priority monitor. Shows live CPU, GPU and memory, groups processes per app the way Activity Monitor does, expands browser tabs and renderer processes, diagnoses idle Claude Code, Cursor or Codex CPU burn, and moves CPU hogs into the macOS background resource band with one click — fully reversible, no admin rights, no telemetry. Ships as a native Swift menu-bar app and as a zero-dependency local web app.",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
-      "downloadUrl": "https://github.com/avantigroupai/ProcessX/releases/download/v1.2.7/ProcessX-1.2.7-universal.dmg",
-      "installUrl": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.7",
-      "releaseNotes": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.7",
+      "downloadUrl": "https://github.com/avantigroupai/ProcessX/releases/download/v1.2.8/ProcessX-1.2.8-universal.dmg",
+      "installUrl": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.8",
+      "releaseNotes": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.8",
       "screenshot": "https://avantigroupai.github.io/processx-web/img/processx-1.2.6.jpg",
-      "softwareVersion": "1.2.7",
+      "softwareVersion": "1.2.8",
       "datePublished": "2026-09-18",
       "dateModified": "2026-10-17",
       "isAccessibleForFree": true,
@@ -445,9 +445,9 @@
       <span><span class="c"># 1. Install via Homebrew (macOS 26+, Apple Silicon &amp; Intel)</span><br>brew install --cask avantigroupai/tap/processx</span>
     </div>
     <div class="hero-cta">
-      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.7/ProcessX-1.2.7-universal.dmg">
+      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.8/ProcessX-1.2.8-universal.dmg">
         <svg class="icon" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M12 3v12m0 0l-4-4m4 4l4-4M5 21h14"/></svg>
-        Download .dmg (v1.2.7)
+        Download .dmg (v1.2.8)
       </a>
       <a class="btn btn-ghost" href="why-prio-darwin-bg/">
         <svg class="icon" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M9 18l6-6-6-6"/></svg>
@@ -536,7 +536,7 @@
     <div class="card wide" style="margin-top:22px">
       <div class="tag">Systems Deep-Dive · Show HN</div>
       <h3><svg class="icon" viewBox="0 0 24 24"><path d="M4 17l6-6-6-6M12 19h8"/></svg> Why parallel AI + build workloads melt MacBooks — and why <span class="mono">PRIO_DARWIN_BG</span> + Swap headroom fix it</h3>
-      <p>Running parallel <strong>Claude</strong>, <strong>Codex</strong>, <strong>Cargo</strong>, and <strong>Playwright</strong> jobs turns MacBooks into jet engines and trashes Swap the moment free APFS SSD headroom drops. <span class="mono">renice</span> is a one-way unprivileged trap on macOS (you can raise a nice value without <span class="mono">sudo</span>, but can never lower it back without root), whereas <span class="mono">PRIO_DARWIN_BG</span> (<span class="mono">setpriority</span> / <span class="mono">taskpolicy -b</span>) is symmetric and 100% reversible without <span class="mono">sudo</span>, throttling CPU, disk I/O, and timer coalescing together while background agents keep making progress.</p>
+      <p>Running parallel <strong>Claude</strong>, <strong>Codex</strong>, <strong>Cargo</strong>, and <strong>Playwright</strong> jobs turns MacBooks into jet engines and trashes Swap the moment free APFS SSD headroom drops. <span class="mono">renice</span> is a one-way unprivileged trap on macOS (you can raise a nice value without <span class="mono">sudo</span>, but can never lower it back without root), whereas <span class="mono">PRIO_DARWIN_BG</span> (<span class="mono">setpriority</span> / <span class="mono">taskpolicy -b</span>) sets XNU's external background bit (<span class="mono">TASK_POLICY_EXTERNAL</span>), which is reversible without <span class="mono">sudo</span> for your own processes without touching internal app state—nudging <span class="mono">sched_amp</span> toward efficiency cores, applying utility-tier disk I/O under contention, and coalescing newly armed timers while background agents keep making progress.</p>
       <p style="margin-top:10px">In v1.2.6, ProcessX pairs that with live <strong>Swap-vs-APFS-headroom diagnostics</strong>, build-guarded <strong>Emergency Cleanup</strong> (reclaiming idle Cargo, Node, and Xcode DerivedData caches without ever touching source repos or AI session histories), and 1-click integrations with <a href="https://avantigroupai.github.io/diskx-web/">DiskX</a> (<a href="https://github.com/avantigroupai/DiskX">GitHub</a>) and <a href="https://avantihtml.avantigroupai.workers.dev/reports/asys/">ASYS</a> (<a href="https://github.com/avantigroupai/asys-releases">GitHub</a>). <a href="why-prio-darwin-bg/">Read the full systems essay →</a></p>
     </div>
   </div>
@@ -883,9 +883,9 @@ npm test         <span class="c"># 179 checks</span></div>
     <h2>Get your Mac back.</h2>
     <p>Free and open source. No installer, no admin rights, no telemetry — and every change it makes is one click away from being undone.</p>
     <div class="cta-actions">
-      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.7/ProcessX-1.2.7-universal.dmg">
+      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.8/ProcessX-1.2.8-universal.dmg">
         <svg class="icon" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M12 3v12m0 0l-4-4m4 4l4-4M5 21h14"/></svg>
-        Download ProcessX 1.2.7
+        Download ProcessX 1.2.8
       </a>
       <a class="btn btn-ghost" href="https://github.com/avantigroupai/ProcessX">Source on GitHub</a>
       <a class="btn btn-ghost" href="https://github.com/avantigroupai/ProcessX/issues">Report an issue</a>
@@ -897,7 +897,7 @@ npm test         <span class="c"># 179 checks</span></div>
       <div class="codeblock" style="margin-top:12px">brew install --cask avantigroupai/tap/processx</div>
 
       <h3 style="margin-top:32px">2. Direct Notarized Disk Image (.dmg)</h3>
-      <p><a href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.7/ProcessX-1.2.7-universal.dmg">Download the notarized disk image</a> — universal (Apple Silicon and Intel). Open it and drag ProcessX to the Applications folder beside it. The image is itself signed, notarized and stapled, and so is the app inside, so it opens with no Gatekeeper warning even on a first launch with no network. Requires macOS 26. <a href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.7/ProcessX-1.2.7-universal.zip">A zip is also available.</a></p>
+      <p><a href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.8/ProcessX-1.2.8-universal.dmg">Download the notarized disk image</a> — universal (Apple Silicon and Intel). Open it and drag ProcessX to the Applications folder beside it. The image is itself signed, notarized and stapled, and so is the app inside, so it opens with no Gatekeeper warning even on a first launch with no network. Requires macOS 26. <a href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.8/ProcessX-1.2.8-universal.zip">A zip is also available.</a></p>
       <p style="margin-top:16px">Or build it yourself with a Swift 6.2 toolchain — <span class="mono">bundle.sh</span> produces the same universal bundle, signed with whatever identity you have:</p>
       <div class="codeblock" style="margin-top:16px">git clone <span class="p">https://github.com/avantigroupai/ProcessX.git</span>
 cd ProcessX/swift <span class="c">&amp;&amp;</span> ./bundle.sh

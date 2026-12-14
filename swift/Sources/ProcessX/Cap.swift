@@ -51,16 +51,24 @@ struct CapRecord: Codable, Equatable, Identifiable {
     var paused: Bool = false
     /// Origin of this cap: "processx" or "asys".
     var origin: String = "processx"
+    /// Owner ProcessX instance identity so a late `--cap-guardian` never
+    /// clobbers a `caps.json` rewritten by a newer ProcessX instance.
+    var ownerPid: pid_t? = nil
+    var ownerStartSec: UInt64? = nil
+    var ownerStartUsec: UInt64? = nil
     var id: String { key }
 
     enum CodingKeys: String, CodingKey {
         case key, name, percent, targets, at, achieved, paused, origin
+        case ownerPid, ownerStartSec, ownerStartUsec
     }
 
     init(key: String, name: String, percent: Double, targets: [CapTarget], at: Date,
-         achieved: Double = 0, paused: Bool = false, origin: String = "processx") {
+         achieved: Double = 0, paused: Bool = false, origin: String = "processx",
+         ownerPid: pid_t? = nil, ownerStartSec: UInt64? = nil, ownerStartUsec: UInt64? = nil) {
         self.key = key; self.name = name; self.percent = percent; self.targets = targets
         self.at = at; self.achieved = achieved; self.paused = paused; self.origin = origin
+        self.ownerPid = ownerPid; self.ownerStartSec = ownerStartSec; self.ownerStartUsec = ownerStartUsec
     }
 
     init(from decoder: Decoder) throws {
@@ -73,6 +81,9 @@ struct CapRecord: Codable, Equatable, Identifiable {
         achieved = try c.decodeIfPresent(Double.self, forKey: .achieved) ?? 0
         paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
         origin = try c.decodeIfPresent(String.self, forKey: .origin) ?? "processx"
+        ownerPid = try c.decodeIfPresent(pid_t.self, forKey: .ownerPid)
+        ownerStartSec = try c.decodeIfPresent(UInt64.self, forKey: .ownerStartSec)
+        ownerStartUsec = try c.decodeIfPresent(UInt64.self, forKey: .ownerStartUsec)
     }
 }
 
@@ -176,14 +187,35 @@ enum CapGuardian {
                             flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT),
                             fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
             if kevent(kq, &ev, 1, nil, 0, nil) == 0 {
-                var out = kevent()
-                while true {
-                    let rc = kevent(kq, nil, 0, &out, 1, nil)
-                    if rc >= 0 {
+                // Verify parent identity *after* EV_ADD: if the parent died and
+                // its PID was reused during cold binary launch, the knote is
+                // attached to a stranger.
+                var parentStillSame = true
+                if parentStartSec > 0 {
+                    if let info = processBSDInfo(of: parent),
+                       UInt64(info.pbi_start_tvsec) == parentStartSec,
+                       UInt64(info.pbi_start_tvusec) == parentStartUsec,
+                       info.pbi_status != zombieStatus {
+                        parentStillSame = true
+                    } else {
+                        parentStillSame = false
                         waitedViaKqueue = true
-                        break
                     }
-                    if errno != EINTR { break }
+                }
+                if parentStillSame {
+                    var out = kevent()
+                    while true {
+                        let rc = kevent(kq, nil, 0, &out, 1, nil)
+                        if rc > 0 {
+                            if (out.flags & UInt16(EV_ERROR)) != 0 || (out.fflags & UInt32(NOTE_EXIT)) != 0 {
+                                waitedViaKqueue = true
+                                break
+                            }
+                            continue
+                        }
+                        if rc == 0 { continue }
+                        if errno != EINTR { break }
+                    }
                 }
             } else if errno == ESRCH {
                 waitedViaKqueue = true
@@ -204,7 +236,18 @@ enum CapGuardian {
         }
 
         var resumed = 0
-        for record in CapPersistence.read() {
+        let allRecords = CapPersistence.read()
+        var hasForeignRecords = false
+        for record in allRecords {
+            if let owner = record.ownerPid {
+                let sameOwner = owner == parent &&
+                    (parentStartSec == 0 || record.ownerStartSec == nil ||
+                     (record.ownerStartSec == parentStartSec && record.ownerStartUsec == parentStartUsec))
+                if !sameOwner {
+                    hasForeignRecords = true
+                    continue
+                }
+            }
             for t in record.targets {
                 guard isSameProcess(t.pid, path: t.path,
                                     startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) else {
@@ -213,7 +256,9 @@ enum CapGuardian {
                 if kill(t.pid, SIGCONT) == 0 { resumed += 1 }
             }
         }
-        CapPersistence.clear()
+        if !hasForeignRecords {
+            CapPersistence.clear()
+        }
         FileHandle.standardError.write(Data("ProcessX cap guardian: resumed \(resumed) process(es)\n".utf8))
         exit(0)
     }
@@ -240,15 +285,22 @@ private final class LiveCap {
     /// PIDs that *we* actually sent SIGSTOP to, so we never SIGCONT a process
     /// that was already stopped by another tool (e.g. a debugger).
     var stoppedByUs: Set<pid_t> = []
+    /// Active strict-leeway timer for this cap's current duty-cycle edge.
+    var timer: DispatchSourceTimer?
 
     init(key: String, name: String, percent: Double, targets: [CapTarget], gen: Int, at: Date = Date()) {
         self.key = key; self.name = name; self.percent = percent
         self.targets = targets; self.gen = gen; self.at = at
     }
 
+    private static let selfInfo = processBSDInfo(of: getpid())
+
     var record: CapRecord {
         CapRecord(key: key, name: name, percent: percent, targets: targets, at: at,
-                  achieved: achieved, paused: paused)
+                  achieved: achieved, paused: paused,
+                  ownerPid: getpid(),
+                  ownerStartSec: Self.selfInfo.map { UInt64($0.pbi_start_tvsec) },
+                  ownerStartUsec: Self.selfInfo.map { UInt64($0.pbi_start_tvusec) })
     }
 }
 
@@ -279,6 +331,8 @@ final class Capper: @unchecked Sendable {
     private var caps: [String: LiveCap] = [:]      // queue-confined
     private var generation = 0
     private var guardian: Process?
+    /// Disables App Nap / TAL timer coalescing while at least one cap is active.
+    private var latencyActivity: NSObjectProtocol?
 
     // MARK: reads
 
@@ -316,6 +370,7 @@ final class Capper: @unchecked Sendable {
             self.generation += 1
             let c = LiveCap(key: key, name: name, percent: percent, targets: targets, gen: self.generation)
             self.caps[key] = c
+            self.beginLatencyActivityIfNeeded()
             // Order is load-bearing: the recovery record and the guardian must both
             // exist before any process is suspended, not after.
             self.persist()
@@ -401,13 +456,18 @@ final class Capper: @unchecked Sendable {
     private func clearLocked(_ key: String) {
         guard let c = caps.removeValue(forKey: key) else { return }
         c.gen = -1                                   // strands any pending continuation
-        for t in c.targets where (!c.running || c.stoppedByUs.contains(t.pid))
+        c.timer?.cancel()
+        c.timer = nil
+        for t in c.targets where c.stoppedByUs.contains(t.pid)
             && isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) {
             _ = kill(t.pid, SIGCONT)
         }
         c.stoppedByUs.removeAll()
         persist()
-        if caps.isEmpty { stopGuardian() }
+        if caps.isEmpty {
+            stopGuardian()
+            endLatencyActivityIfIdle()
+        }
         Audit.log("UNCAP    key=\(c.key) name=\(c.name)")
     }
 
@@ -422,19 +482,24 @@ final class Capper: @unchecked Sendable {
                 _ = kill(t.pid, SIGCONT)
             }
         }
-        var addedNew = false
-        for t in fresh where !existing.contains(t.pid) {
-            addedNew = true
-            if !c.running,
-               isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec),
-               processBSDInfo(of: t.pid)?.pbi_status != Sampler.stoppedStatus {
-                if kill(t.pid, SIGSTOP) == 0 { c.stoppedByUs.insert(t.pid) }
-            }
-        }
-        // A newly joined helper brings its lifetime CPU ticks; reset the baseline
-        // so the next period does not mistake that jump for a 10000% CPU burst.
-        if addedNew { c.lastStamp = 0 }
+        let newTargets = fresh.filter { !existing.contains($0.pid) }
         c.targets = fresh
+        if !newTargets.isEmpty {
+            // Persist recovery record and emergency table *before* sending SIGSTOP
+            // to any newly discovered helper.
+            persist()
+            if !c.running {
+                for t in newTargets {
+                    if isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec),
+                       processBSDInfo(of: t.pid)?.pbi_status != Sampler.stoppedStatus {
+                        if kill(t.pid, SIGSTOP) == 0 { c.stoppedByUs.insert(t.pid) }
+                    }
+                }
+            }
+            // A newly joined helper brings its lifetime CPU ticks; reset the baseline
+            // so the next period does not mistake that jump for a 10000% CPU burst.
+            c.lastStamp = 0
+        }
     }
 
     private func persist() {
@@ -484,8 +549,13 @@ final class Capper: @unchecked Sendable {
         }
         guard !c.targets.isEmpty else {
             caps.removeValue(forKey: key)
+            c.timer?.cancel()
+            c.timer = nil
             persist()
-            if caps.isEmpty { stopGuardian() }
+            if caps.isEmpty {
+                stopGuardian()
+                endLatencyActivityIfIdle()
+            }
             Audit.log("UNCAP    key=\(key) name=\(c.name) (all processes exited)")
             return
         }
@@ -496,7 +566,7 @@ final class Capper: @unchecked Sendable {
         if c.paused {
             resume(c)
             c.achieved = 0
-            queue.asyncAfter(deadline: .now() + .milliseconds(Self.periodMs)) { [weak self] in
+            scheduleAfter(ms: Self.periodMs, for: c) { [weak self] in
                 self?.step(key: key, gen: gen)
             }
             return
@@ -528,19 +598,45 @@ final class Capper: @unchecked Sendable {
         resume(c)
 
         guard runMs < Self.periodMs else {
-            queue.asyncAfter(deadline: .now() + .milliseconds(Self.periodMs)) { [weak self] in
+            scheduleAfter(ms: Self.periodMs, for: c) { [weak self] in
                 self?.step(key: key, gen: gen)
             }
             return
         }
-        queue.asyncAfter(deadline: .now() + .milliseconds(runMs)) { [weak self] in
+        scheduleAfter(ms: runMs, for: c) { [weak self] in
             guard let self, let c = self.caps[key], c.gen == gen else { return }
             // Paused since this period began: skip the stop, keep the schedule.
             if !c.paused { self.suspend(c) }
-            self.queue.asyncAfter(deadline: .now() + .milliseconds(Self.periodMs - runMs)) { [weak self] in
+            self.scheduleAfter(ms: Self.periodMs - runMs, for: c) { [weak self] in
                 self?.step(key: key, gen: gen)
             }
         }
+    }
+
+    private func scheduleAfter(ms: Int, for c: LiveCap, _ block: @escaping () -> Void) {
+        c.timer?.cancel()
+        let t = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        t.schedule(deadline: .now() + .milliseconds(ms), leeway: .milliseconds(0))
+        t.setEventHandler { [weak t] in
+            t?.cancel()
+            block()
+        }
+        c.timer = t
+        t.resume()
+    }
+
+    private func beginLatencyActivityIfNeeded() {
+        guard latencyActivity == nil else { return }
+        latencyActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "ProcessX hard CPU cap duty cycle"
+        )
+    }
+
+    private func endLatencyActivityIfIdle() {
+        guard caps.isEmpty, let act = latencyActivity else { return }
+        ProcessInfo.processInfo.endActivity(act)
+        latencyActivity = nil
     }
 
     private static func cpuTicks(_ pid: pid_t) -> UInt64? {

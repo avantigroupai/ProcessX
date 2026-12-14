@@ -512,7 +512,41 @@ enum SelfTest {
             CapEmergency.resumeAll()
             Thread.sleep(forTimeInterval: 0.3)
             check("emergency resume unfreezes it", !stopped(pid))
+            // Stress 4-slot wait-free reader/writer concurrency in CapEmergencyShim
+            let wg = DispatchGroup()
+            for iter in 0..<200 {
+                wg.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    CapEmergency.set(iter % 2 == 0 ? [pid] : [pid, getpid()])
+                    wg.leave()
+                }
+                if iter % 5 == 0 { CapEmergency.resumeAll() }
+            }
+            wg.wait()
             CapEmergency.set([])
+
+            // clearLocked must respect stoppedByUs even when !c.running (stopped phase):
+            // a process already stopped by someone else (e.g. Ctrl-Z / lldb) must stay stopped.
+            let foreign = burner()
+            try foreign.run()
+            let fpid = foreign.processIdentifier
+            Thread.sleep(forTimeInterval: 0.2)
+            let fpath = executablePath(of: fpid) ?? "/usr/bin/yes"
+            let fInfo = processBSDInfo(of: fpid)
+            let fSec = fInfo.map { UInt64($0.pbi_start_tvsec) } ?? 0
+            let fUsec = fInfo.map { UInt64($0.pbi_start_tvusec) } ?? 0
+            _ = kill(fpid, SIGSTOP)
+            Thread.sleep(forTimeInterval: 0.1)
+            check("foreign target is pre-stopped", stopped(fpid))
+            capper.set(key: "foreign-sstop", name: "yes", percent: 5,
+                       targets: [CapTarget(pid: pid, path: path),
+                                 CapTarget(pid: fpid, path: fpath, startedAtSec: fSec, startedAtUsec: fUsec)])
+            Thread.sleep(forTimeInterval: 0.5)
+            capper.clear("foreign-sstop")
+            Thread.sleep(forTimeInterval: 0.3)
+            check("clearLocked preserves foreign SSTOP when uncapping during stopped phase", stopped(fpid))
+            _ = kill(fpid, SIGCONT)
+            foreign.terminate()
 
             hog.terminate()
         } catch {
@@ -709,6 +743,40 @@ enum SelfTest {
             check("guardian resumed the process after its owner died", !stopped(pid),
                   String(format: "after %.1fs", waited))
             check("guardian cleared the recovery record", CapPersistence.read().isEmpty)
+
+            // Guardian must NOT clobber caps.json if rewritten by another ProcessX owner.
+            let newerOwner = Process()
+            newerOwner.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            newerOwner.arguments = ["30"]
+            try newerOwner.run()
+            let newerInfo = processBSDInfo(of: newerOwner.processIdentifier)
+            let nSec = newerInfo.map { UInt64($0.pbi_start_tvsec) } ?? 0
+            let nUsec = newerInfo.map { UInt64($0.pbi_start_tvusec) } ?? 0
+            CapPersistence.write([CapRecord(
+                key: "selftest-newer", name: "yes", percent: 10,
+                targets: [CapTarget(pid: pid, path: path,
+                                    startedAtSec: UInt64(processBSDInfo(of: pid)?.pbi_start_tvsec ?? 0),
+                                    startedAtUsec: UInt64(processBSDInfo(of: pid)?.pbi_start_tvusec ?? 0))],
+                at: Date(),
+                ownerPid: getpid(),
+                ownerStartSec: UInt64(processBSDInfo(of: getpid())?.pbi_start_tvsec ?? 0),
+                ownerStartUsec: UInt64(processBSDInfo(of: getpid())?.pbi_start_tvusec ?? 0)
+            )])
+            _ = kill(pid, SIGSTOP)
+            let guard2 = Process()
+            guard2.executableURL = Bundle.main.executableURL
+            guard2.arguments = ["--cap-guardian", String(newerOwner.processIdentifier), tmpCaps.path, String(nSec), String(nUsec)]
+            guard2.standardOutput = FileHandle.nullDevice
+            guard2.standardError = FileHandle.nullDevice
+            try guard2.run()
+            Thread.sleep(forTimeInterval: 0.4)
+            newerOwner.terminate()
+            newerOwner.waitUntilExit()
+            guard2.waitUntilExit()
+            check("guardian preserves caps.json owned by another ProcessX instance",
+                  !CapPersistence.read().isEmpty)
+            check("guardian does not SIGCONT targets owned by another instance", stopped(pid))
+            CapPersistence.clear()
 
             _ = kill(pid, SIGCONT)        // whatever happened above, don't leave it stopped
             orphan.terminate()

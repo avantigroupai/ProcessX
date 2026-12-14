@@ -25,13 +25,13 @@ brew install --cask avantigroupai/tap/processx
 
 ### 2. Direct Notarized `.dmg` (macOS 26+, Apple Silicon & Intel)
 
-Download [`ProcessX-1.2.7-universal.dmg`](https://github.com/avantigroupai/ProcessX/releases/download/v1.2.7/ProcessX-1.2.7-universal.dmg) from [GitHub Releases](https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.7) and drag `ProcessX.app` to `/Applications`.
+Download [`ProcessX-1.2.8-universal.dmg`](https://github.com/avantigroupai/ProcessX/releases/download/v1.2.8/ProcessX-1.2.8-universal.dmg) from [GitHub Releases](https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.8) and drag `ProcessX.app` to `/Applications`.
 
 ## Why no other macOS tool can do a CPU cap like ProcessX
 
 Running parallel **Claude Code**, **Codex**, **Cargo**, and **Playwright** jobs turns modern MacBooks into jet engines — and when free APFS SSD headroom drops, macOS swapfile expansion trashes SLC write cache and stalls the foreground UI.
 
-1. **Reversible `PRIO_DARWIN_BG` (`taskpolicy -b` / `setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)`):** Unlike unprivileged `renice` — a one-way door you can raise without `root` but can never lower back — `PRIO_DARWIN_BG` is **100% symmetric without `sudo`** and throttles **CPU scheduling, disk I/O, and timer coalescing** together.
+1. **Reversible `PRIO_DARWIN_BG` (`taskpolicy -b` / `setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG)`):** Unlike unprivileged `renice` — a one-way door you can raise without `root` but can never lower back — `PRIO_DARWIN_BG` sets XNU's external background policy (`TASK_POLICY_EXTERNAL`), which is **reversible without `sudo`** for processes you own (without disturbing a process's own `TASK_POLICY_INTERNAL` state). It lowers CPU QoS/priority, nudges `sched_amp` toward efficiency cores (spilling to P-cores if E-cores saturate or importance boosts apply), sets utility-tier disk I/O under contention, and coalesces newly armed timers.
 2. **3-Layer Crash-Safe Hard CPU Cap:** Duty-cycled `SIGSTOP`/`SIGCONT` over 200 ms windows with PID + kernel start-time persistence (`caps.json`) written *before* the first `SIGSTOP`, an async-signal-safe C `sigaction` resume table for catchable fatal signals, and a detached `kqueue` guardian (`ProcessX --cap-guardian`) waiting on `EVFILT_PROC` (`NOTE_EXIT`) so even `kill -9` on ProcessX never leaves a target app frozen.
 3. **Swap-vs-APFS Headroom & Emergency Cleanup:** ProcessX pairs priority control with live Swap-vs-SSD headroom diagnostics and a **build-guarded Emergency Cleanup** sheet that safely reclaims gigabytes of idle Cargo, npm/pnpm/Yarn/Bun, and Xcode `DerivedData` caches while **never touching source repos or AI session histories** (`.claude`, `.codex`, `.grok`, `orca`).
 4. **Ecosystem integrations:** Launch **[DiskX](https://avantigroupai.github.io/diskx-web/)** ([GitHub](https://github.com/avantigroupai/DiskX)) for deep APFS/snapshot treemaps or **[ASYS](https://avantihtml.avantigroupai.workers.dev/reports/asys/)** ([GitHub](https://github.com/avantigroupai/asys-releases)) for full system diagnostics directly from the Disk & Swap inspector.
@@ -84,8 +84,8 @@ caps) live in `policy.json` and are loaded by the Node server under `lib/`.
 - **Auto-tame (watchdog)** — optional setting ("Auto-tame background hogs").
   When ON, any *background* process that stays above the CPU threshold for
   ~8 s (3 consecutive ticks) is moved to the background band automatically —
-  the classic case being an `ffmpeg` encode that should finish quietly on the
-  efficiency cores instead of starving the UI. Bringing an auto-tamed app to
+  the classic case being an `ffmpeg` encode that XNU's `sched_amp` recommends for
+  efficiency cores (spilling to P-cores only if E-cores saturate) instead of starving the UI. Bringing an auto-tamed app to
   the foreground restores it instantly (focus rescue), and a manually restored
   process gets a 10-minute cooldown so the watchdog never fights you. The same
   protected/media/foreground exclusions as QuickFast apply.
@@ -180,11 +180,11 @@ do by calling `taskpolicy` directly.
 - **Per-process GPU is native-app only.** The Swift app reads each process's
   accumulated GPU time from IOKit (`AGXDeviceUserClient`), no admin rights
   needed; the web build still shows device-wide GPU utilization only.
-- **A cap can't hold a process below ~2 % of its unconstrained usage.** Every
-  capped group keeps a sliver of each duty cycle so it is never frozen outright,
-  which puts a floor under how low a cap can go. A capped app is also genuinely
-  unresponsive while suspended — sockets can time out and timers drift — which is
-  inherent to the technique, not a bug in this implementation.
+- **A cap's ~2 % floor is nominal (4 ms / 200 ms).** Every
+  capped group keeps a 4 ms sliver of each 200 ms duty cycle so it is never frozen outright,
+  which puts a nominal ~2 % floor under how low a cap can go (actual achieved CPU can sit higher under scheduler/timer jitter). A capped app is also genuinely
+  unresponsive while `SIGSTOP`ed — userspace/XPC locks held across a stop slice stall waiters, sockets can time out, and timers drift — which is
+  inherent to `SIGSTOP`/`SIGCONT`, not a bug in this implementation.
 - **Browser tabs are identified by renderer PID**, not page title — reading tab
   titles would require attaching to each browser's debug port.
 - **A renderer outside the background band is not necessarily on screen.**

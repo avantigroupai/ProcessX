@@ -569,7 +569,16 @@ final class Monitor: ObservableObject {
                 key: key,
                 name: g.name,
                 percent: stagePct,
-                targets: asys.pids.map { CapTarget(pid: $0, path: executablePath(of: $0) ?? "") },
+                targets: asys.pids.map { pid in
+                    let sample = model.byPID[pid]
+                    let info = sample == nil ? processBSDInfo(of: pid) : nil
+                    return CapTarget(
+                        pid: pid,
+                        path: sample?.path ?? executablePath(of: pid) ?? "",
+                        startedAtSec: sample?.startedAt ?? info.map { UInt64($0.pbi_start_tvsec) } ?? 0,
+                        startedAtUsec: sample?.startedAtUsec ?? info.map { UInt64($0.pbi_start_tvusec) } ?? 0
+                    )
+                },
                 at: asys.since,
                 achieved: asys.cpuPct,
                 paused: model.isFront(key),
@@ -877,6 +886,7 @@ final class Monitor: ObservableObject {
         var rescued = false
         for rec in store.all where rec.origin != .manual {
             if let p = model.byPID[rec.pid], p.path == rec.path,
+               (rec.startedAtSec == 0 || (p.startedAt == rec.startedAtSec && p.startedAtUsec == rec.startedAtUsec)),
                model.isFront(p.groupKey) || rec.pid == frontPID {
                 _ = Throttle.setBackground(rec.pid, false)
                 store.remove(rec.pid)
@@ -927,7 +937,8 @@ final class Monitor: ObservableObject {
             guard let p = model.byPID[pid] else { continue }
             guard Throttle.setBackground(pid, true) else { continue }
             let display = Grouping.appName(of: p.path) ?? p.name
-            store.add(ThrottleRecord(pid: pid, path: p.path, name: display, origin: .auto, at: Date()))
+            store.add(ThrottleRecord(pid: pid, path: p.path, name: display, origin: .auto, at: Date(),
+                                     startedAtSec: p.startedAt, startedAtUsec: p.startedAtUsec))
             hotStreak[pid] = nil
             applied.append(display)
         }

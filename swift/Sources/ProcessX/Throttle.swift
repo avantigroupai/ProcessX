@@ -48,14 +48,6 @@ enum Throttle {
     static func setBackground(_ pid: pid_t, _ on: Bool) -> Bool {
         setpriority(PRIO_DARWIN_PROCESS, id_t(pid), on ? PRIO_DARWIN_BG : 0) == 0
     }
-
-    /// Also drop disk I/O priority, matching what `taskpolicy -b` does — a heavy
-    /// encode starves the UI through the disk queue as much as through the CPU.
-    /// Best-effort: unlike setpriority this only applies to the calling process on
-    /// some releases, so its failure must not fail the throttle.
-    static func setIOPolicy(_ pid: pid_t, background: Bool) {
-        _ = pid; _ = background // reserved: no public per-pid setiopolicy_np exists
-    }
 }
 
 /// Persisted record of what *we* throttled, so Restore only touches our own work
