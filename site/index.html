@@ -39,10 +39,10 @@
       "processorRequirements": "Apple Silicon or Intel",
       "description": "Free, open-source macOS process and priority monitor. Shows live CPU, GPU and memory, groups processes per app the way Activity Monitor does, and moves CPU hogs into the macOS background resource band with one click — fully reversible, no admin rights, no telemetry. Ships as a native Swift menu-bar app and as a zero-dependency local web app.",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
-      "downloadUrl": "https://github.com/avantigroupai/ProcessX/releases/download/v1.2.5/ProcessX-1.2.5-universal.dmg",
-      "installUrl": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.5",
-      "releaseNotes": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.5",
-      "softwareVersion": "1.2.5",
+      "downloadUrl": "https://github.com/avantigroupai/ProcessX/releases/download/v1.2.6/ProcessX-1.2.6-universal.dmg",
+      "installUrl": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.6",
+      "releaseNotes": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.6",
+      "softwareVersion": "1.2.6",
       "datePublished": "2026-09-18",
       "isAccessibleForFree": true,
       "license": "https://github.com/avantigroupai/ProcessX",
@@ -386,7 +386,7 @@
       <a href="#alternatives">Alternatives</a>
       <a href="#faq">FAQ</a>
       <a href="contact/">Contact</a>
-      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.5/ProcessX-1.2.5-universal.dmg">Download</a>
+      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.6/ProcessX-1.2.6-universal.dmg">Download</a>
     </div>
   </div>
 </nav>
@@ -398,9 +398,9 @@
     <h1>Your Mac isn't slow. <span class="muted">It's just badly scheduled.</span></h1>
     <p class="lede">Some background process — a build, an encode, sixty browser tabs, a long-running AI coding session — is taking every core it can get, and the app in front of you is fighting it for CPU. ProcessX moves the hog into the macOS <strong>background band</strong> with one click. It keeps running. You get your Mac back. <strong>Fully reversible</strong>, no admin rights.</p>
     <div class="hero-cta">
-      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.5/ProcessX-1.2.5-universal.dmg">
+      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.6/ProcessX-1.2.6-universal.dmg">
         <svg class="icon" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M12 3v12m0 0l-4-4m4 4l4-4M5 21h14"/></svg>
-        Download 1.2.5
+        Download 1.2.6
       </a>
       <a class="btn btn-ghost" href="#how">
         <svg class="icon" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M9 18l6-6-6-6"/></svg>
@@ -502,6 +502,46 @@
         <div class="ib"><svg class="icon" viewBox="0 0 24 24"><path d="M22 12h-4l-3 8L9 4l-3 8H2"/></svg></div>
         <h3>Zero-subprocess sampling</h3>
         <p>The native build reads <span class="mono">proc_pidinfo</span>, <span class="mono">host_statistics64</span> and IOKit directly — <strong>no subprocesses at all</strong>, every two seconds. A monitor that costs measurable CPU is a contradiction.</p>
+      </div>
+      <div class="feat">
+        <div class="ib"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 14h18M7 16.5h.01M10.5 16.5h.01"/></svg></div>
+        <h3>Disk &amp; Swap Diagnostics</h3>
+        <p>New in 1.2.6. Live free disk space with <strong>APFS purgeable delta</strong>, <span class="mono">vm.swapusage</span>, compressed memory, and <strong>pageouts/swapouts thrashing awareness</strong>. Flags tight swap headroom before macOS stalls.</p>
+      </div>
+      <div class="feat">
+        <div class="ib"><svg class="icon" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 10v6M14 10v6"/></svg></div>
+        <h3>Emergency Disk Cleanup</h3>
+        <p>New in 1.2.6. Non-blocking dry-run preview &amp; 1-click cleanup for Cargo, Node/npm/pnpm/yarn/bun, Xcode DerivedData, and opt-in Homebrew/uv/Docker caches — guarded against active builds and strictly protecting AI sessions (<span class="mono">.claude</span>, <span class="mono">.codex</span>, <span class="mono">.grok</span>, <span class="mono">orca</span>) and source repos.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- Companion Tools -->
+<section id="companions">
+  <div class="wrap">
+    <div class="sec-head">
+      <div class="kicker">Companion tools</div>
+      <h2>Works cleanly with DiskX and ASYS.</h2>
+      <p>1-click integration inside the Disk &amp; Swap Inspector and menu-bar diagnostics strip — go from high-level pressure to exact folders or root-cause analysis without leaving your workflow.</p>
+    </div>
+    <div class="split">
+      <div class="card">
+        <div class="tag">Disk map</div>
+        <h3><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M3 12h9"/></svg> DiskX</h3>
+        <p>Interactive APFS treemap analyzer built for macOS. Launch DiskX in one click from ProcessX when disk headroom tightens to visually pinpoint the exact directories consuming space.</p>
+        <div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap">
+          <a class="btn btn-ghost" href="https://avantigroupai.github.io/diskx-web/">DiskX Website</a>
+          <a class="btn btn-ghost" href="https://github.com/avantigroupai/DiskX">DiskX on GitHub</a>
+        </div>
+      </div>
+      <div class="card">
+        <div class="tag">Root-cause diagnostics</div>
+        <h3><svg class="icon" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.4 3 8.4 7 10 4-1.6 7-5.6 7-10V6l-7-3z"/><path d="M9.5 12h5M12 9.5v5"/></svg> ASYS (AgenticSysadmin)</h3>
+        <p>Local-first macOS root-cause analysis and developer bloat diagnostics. ProcessX detects active ASYS CPU caps for bidirectional 1-click uncap and runs read-only <span class="mono">asys dev-scan</span> inline.</p>
+        <div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap">
+          <a class="btn btn-ghost" href="https://asys.ai">Visit asys.ai</a>
+        </div>
       </div>
     </div>
   </div>
@@ -722,9 +762,9 @@ npm test         <span class="c"># 179 checks</span></div>
     <h2>Get your Mac back.</h2>
     <p>Free and open source. No installer, no admin rights, no telemetry — and every change it makes is one click away from being undone.</p>
     <div class="cta-actions">
-      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.5/ProcessX-1.2.5-universal.dmg">
+      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.6/ProcessX-1.2.6-universal.dmg">
         <svg class="icon" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M12 3v12m0 0l-4-4m4 4l4-4M5 21h14"/></svg>
-        Download ProcessX 1.2.5
+        Download ProcessX 1.2.6
       </a>
       <a class="btn btn-ghost" href="https://github.com/avantigroupai/ProcessX">Source on GitHub</a>
       <a class="btn btn-ghost" href="https://github.com/avantigroupai/ProcessX/issues">Report an issue</a>
@@ -732,12 +772,12 @@ npm test         <span class="c"># 179 checks</span></div>
 
     <div class="install">
       <h3>Native menu-bar app</h3>
-      <p><a href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.5/ProcessX-1.2.5-universal.dmg">Download the notarized disk image</a> — universal (Apple Silicon and Intel). Open it and drag ProcessX to the Applications folder beside it. The image is itself signed, notarized and stapled, and so is the app inside, so it opens with no Gatekeeper warning even on a first launch with no network. Requires macOS 26. <a href="https://github.com/avantigroupai/ProcessX/releases/latest">A zip is also available.</a></p>
+      <p><a href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.6/ProcessX-1.2.6-universal.dmg">Download the notarized disk image</a> — universal (Apple Silicon and Intel). Open it and drag ProcessX to the Applications folder beside it. The image is itself signed, notarized and stapled, and so is the app inside, so it opens with no Gatekeeper warning even on a first launch with no network. Requires macOS 26. <a href="https://github.com/avantigroupai/ProcessX/releases/latest">A zip is also available.</a></p>
       <p style="margin-top:16px">Or build it yourself with a Swift 6.2 toolchain — <span class="mono">bundle.sh</span> produces the same universal bundle, signed with whatever identity you have:</p>
       <div class="codeblock" style="margin-top:16px">git clone <span class="p">https://github.com/avantigroupai/ProcessX.git</span>
 cd ProcessX/swift <span class="c">&amp;&amp;</span> ./bundle.sh
 cp -R build/ProcessX.app /Applications/
-swift run -c release ProcessX --selftest   <span class="c"># 68 real-syscall checks</span></div>
+swift run -c release ProcessX --selftest   <span class="c"># 217 real-syscall checks</span></div>
       <h3 style="margin-top:32px">Local web app</h3>
       <p>Node 18 or later. No npm install step — there are no dependencies to install.</p>
       <div class="codeblock" style="margin-top:16px">cd ProcessX
