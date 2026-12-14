@@ -23,11 +23,11 @@
 <meta property="og:title" content="ProcessX — macOS Process Explorer &amp; Priority Monitor">
 <meta property="og:description" content="Free, open-source macOS process explorer and priority monitor. Inspect live CPU, GPU and memory, diagnose Claude Code / Cursor / Codex CPU burn, and move background hogs into the macOS background band with one reversible click.">
 <meta property="og:url" content="https://avantigroupai.github.io/processx-web/">
-<meta property="og:image" content="https://avantigroupai.github.io/processx-web/img/processx-1.2.4.jpg">
+<meta property="og:image" content="https://avantigroupai.github.io/processx-web/img/processx-1.2.6.jpg">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="ProcessX — macOS Process Explorer &amp; Priority Monitor">
 <meta name="twitter:description" content="Free, open-source macOS process explorer and priority monitor. Move CPU hogs into the macOS background band with one reversible click — no admin rights.">
-<meta name="twitter:image" content="https://avantigroupai.github.io/processx-web/img/processx-1.2.4.jpg">
+<meta name="twitter:image" content="https://avantigroupai.github.io/processx-web/img/processx-1.2.6.jpg">
 <link rel="alternate" type="text/plain" href="/processx-web/llms.txt" title="LLM-readable summary">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%233987e5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 12h-4l-3 8L9 4l-3 8H2'/%3E%3C/svg%3E">
 <script type="application/ld+json">
@@ -48,7 +48,7 @@
       "downloadUrl": "https://github.com/avantigroupai/ProcessX/releases/download/v1.2.6/ProcessX-1.2.6-universal.dmg",
       "installUrl": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.6",
       "releaseNotes": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.6",
-      "screenshot": "https://avantigroupai.github.io/processx-web/img/processx-1.2.4.jpg",
+      "screenshot": "https://avantigroupai.github.io/processx-web/img/processx-1.2.6.jpg",
       "softwareVersion": "1.2.6",
       "datePublished": "2026-09-18",
       "dateModified": "2026-10-17",
@@ -455,13 +455,13 @@
       <span><svg class="icon" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg> Every change is undoable</span>
     </div>
 
-    <!-- Real capture of ProcessX 1.2.4 (dark theme) on a live Mac -->
+    <!-- Real capture of ProcessX 1.2.6 (Liquid Glass, dark theme) on a live Mac -->
     <div class="shot">
       <picture>
-        <source type="image/webp" srcset="img/processx-1.2.4-1x.webp 1274w, img/processx-1.2.4.webp 2548w" sizes="(min-width: 1180px) 1140px, 100vw">
-        <img class="window shot-img" src="img/processx-1.2.4.jpg" width="1274" height="1040" fetchpriority="high" decoding="async" alt="ProcessX macOS process explorer and priority monitor: CPU, GPU, memory and slowed-down gauge cards above a table of running apps grouped per app, with CPU, memory, per-process GPU and priority columns and Cap, Slow down and Quit actions on each row.">
+        <source type="image/webp" srcset="img/processx-1.2.6-1x.webp 1274w, img/processx-1.2.6.webp 1274w" sizes="(min-width: 1180px) 1140px, 100vw">
+        <img class="window shot-img" src="img/processx-1.2.6.jpg" width="1274" height="964" fetchpriority="high" decoding="async" alt="ProcessX 1.2.6 macOS process explorer and priority monitor in Liquid Glass: CPU, GPU, Memory with Swap and Compressed subline, Disk with free/purgeable headroom and Clean Up badge, and Slowed down gauge cards above a table of running apps with CPU, memory, per-process GPU and priority columns and Cap, Slow down and Quit actions.">
       </picture>
-      <p class="shot-cap">The picture is a 1.2.4 capture. The download is 1.2.6.</p>
+      <p class="shot-cap">Live capture of ProcessX 1.2.6 (Liquid Glass) — CPU, GPU, Memory &amp; Swap, Disk headroom, and Slowed down.</p>
     </div>
   </div>
 </header>
@@ -623,8 +623,25 @@
         <h3><svg class="icon" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.4 3 8.4 7 10 4-1.6 7-5.6 7-10V6l-7-3z"/><path d="M9.5 12h5M12 9.5v5"/></svg> ASYS (AgenticSysadmin)</h3>
         <p>Local-first macOS root-cause analysis and developer bloat diagnostics. ProcessX detects active ASYS CPU caps for bidirectional 1-click uncap and runs read-only <span class="mono">asys dev-scan</span> inline.</p>
         <div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap">
-          <a class="btn btn-ghost" href="https://asys.ai">Visit asys.ai</a>
+          <a class="btn btn-ghost" href="https://avantihtml.avantigroupai.workers.dev/reports/asys/">ASYS Website</a>
+          <a class="btn btn-ghost" href="https://github.com/avantigroupai/asys-releases">ASYS Releases</a>
         </div>
+      </div>
+    </div>
+    <div class="split" style="margin-top:24px">
+      <div>
+        <picture>
+          <source type="image/webp" srcset="img/processx-1.2.6-inspector.webp">
+          <img class="window shot-img" src="img/processx-1.2.6-inspector.jpg" width="1457" height="964" loading="lazy" decoding="async" alt="ProcessX 1.2.6 Disk, Swap &amp; VM Diagnostics inspector showing APFS purgeable delta, swap headroom, Emergency Cleanup button, and 1-click Open DiskX, Open ASYS, and Scan with ASYS integrations.">
+        </picture>
+        <p class="shot-cap">Disk, Swap &amp; VM Diagnostics popover with Open DiskX &amp; Scan with ASYS.</p>
+      </div>
+      <div>
+        <picture>
+          <source type="image/webp" srcset="img/processx-1.2.6-cleanup.webp">
+          <img class="window shot-img" src="img/processx-1.2.6-cleanup.jpg" width="1274" height="964" loading="lazy" decoding="async" alt="ProcessX 1.2.6 Emergency Disk Cleanup sheet with active build guard engaged, Cargo and Node/JS cache sizes, and strict protection for AI sessions and source repos.">
+        </picture>
+        <p class="shot-cap">Emergency Disk Cleanup with active build guard &amp; AI-session protection.</p>
       </div>
     </div>
   </div>
