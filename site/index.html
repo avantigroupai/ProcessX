@@ -175,7 +175,7 @@
     }
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html { scroll-behavior: smooth; }
+  html { scroll-behavior: smooth; overflow-x: hidden; }
   body {
     font-family: var(--font);
     background: var(--bg);
@@ -245,9 +245,57 @@
     max-width: 24ch; margin-bottom: 26px; text-wrap: balance;
   }
   h1 .muted { color: var(--ink-3); }
-  .lede { font-size: clamp(17px, 2.1vw, 21px); color: var(--ink-2); max-width: 58ch; margin-bottom: 36px; }
-  .hero-cta { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+  .lede { font-size: clamp(17px, 2.1vw, 21px); color: var(--ink-2); max-width: 58ch; margin-bottom: 0; }
+  .hero-cta { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-top: 28px; }
   .hero-cta .btn { padding: 13px 24px; font-size: 15.5px; }
+  .hero-brew {
+    margin: 16px 0 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    max-width: 100%;
+    padding: 10px 14px;
+    background: var(--bg-2);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--ink-2);
+  }
+  .hero-brew code {
+    font-family: inherit;
+    font-size: inherit;
+    white-space: nowrap;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .hero-brew code::-webkit-scrollbar { display: none; }
+  .hero-brew .prompt { color: var(--ink-4); user-select: none; margin-right: 6px; }
+  .hero-brew-copy {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--pane);
+    color: var(--ink-2);
+    font-family: var(--font);
+    font-size: 12.5px;
+    font-weight: 560;
+    line-height: 1.2;
+    cursor: pointer;
+    transition: border-color .15s, color .15s, background .15s;
+  }
+  .hero-brew-copy:hover { border-color: var(--line-strong); color: var(--ink); background: var(--pane-2); }
+  .hero-brew-copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .hero-brew-copy.is-copied { border-color: var(--accent); color: var(--accent); }
+  .hero-brew-copy .icon { width: 14px; height: 14px; }
+  .hero-brew-copy .icon[hidden] { display: none; }
   .hero-note { margin-top: 20px; font-size: 13.5px; color: var(--ink-3); display: flex; gap: 20px; flex-wrap: wrap; }
   .hero-note span { display: inline-flex; align-items: center; gap: 7px; }
   .hero-note .icon { width: 15px; height: 15px; color: var(--ink-3); }
@@ -408,6 +456,7 @@
     section { padding: 64px 0; }
     .sec-head { margin-bottom: 36px; }
     .eyebrow { border-radius: 14px; }
+    .hero-brew { width: 100%; padding: 9px 12px; gap: 10px; font-size: 12px; }
     .card, .feat, .step { padding: 24px 22px; }
   }
 </style>
@@ -441,9 +490,6 @@
     <span class="eyebrow"><span class="dot"></span> ProcessX · macOS process explorer &amp; priority monitor · Swift menu bar</span>
     <h1>Claude Code, Cursor or Codex is using all your CPU. <span class="muted">Fix the session first.</span></h1>
     <p class="lede"><strong>ProcessX</strong> is a free, open-source <strong>macOS process explorer and priority monitor</strong>. Idle Claude Code at half a core has a file-and-hook cause; Cursor and Codex spinning their fans are separate bugs. Fix that first. If the work is real, the <strong>background band</strong> is what keeps the window you're typing in responsive.</p>
-    <div class="codeblock" style="margin:24px auto 0;max-width:620px;text-align:left;display:flex;align-items:center;justify-content:space-between;gap:12px">
-      <span><span class="c"># 1. Install via Homebrew (macOS 26+, Apple Silicon &amp; Intel)</span><br>brew install --cask avantigroupai/tap/processx</span>
-    </div>
     <div class="hero-cta">
       <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.11/ProcessX-1.2.11-universal.dmg">
         <svg class="icon" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M12 3v12m0 0l-4-4m4 4l4-4M5 21h14"/></svg>
@@ -454,8 +500,16 @@
         Why PRIO_DARWIN_BG
       </a>
     </div>
-    <div class="codeblock" style="margin-top:14px;display:inline-block;padding:10px 16px">brew install --cask avantigroupai/tap/processx</div>
+    <div class="hero-brew">
+      <code><span class="prompt" aria-hidden="true">$</span>brew install --cask avantigroupai/tap/processx</code>
+      <button type="button" class="hero-brew-copy" data-copy="brew install --cask avantigroupai/tap/processx" aria-label="Copy Homebrew install command">
+        <svg class="icon copy-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        <svg class="icon check-icon" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M20 6 9 17l-5-5"/></svg>
+        <span class="copy-label">Copy</span>
+      </button>
+    </div>
     <div class="hero-note">
+      <span><svg class="icon" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg> macOS 26+, Apple Silicon &amp; Intel</span>
       <span><svg class="icon" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.4 3 8.4 7 10 4-1.6 7-5.6 7-10V6l-7-3z"/></svg> No admin rights, no kext</span>
       <span><svg class="icon" viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 5.1A9 9 0 0121 12c-.3.8-.7 1.6-1.2 2.3M6.6 6.6A9 9 0 003 12c1.7 4 5 6 9 6a9 9 0 003.4-.7"/></svg> No telemetry, no network</span>
       <span><svg class="icon" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg> Every change is undoable</span>
@@ -944,6 +998,51 @@ npm test         <span class="c"># 179-check QA harness</span></div>
     </div>
   </div>
 </footer>
+
+<script>
+(function () {
+  var btn = document.querySelector('.hero-brew-copy');
+  if (!btn) return;
+  var label = btn.querySelector('.copy-label');
+  var copyIcon = btn.querySelector('.copy-icon');
+  var checkIcon = btn.querySelector('.check-icon');
+  var timer = null;
+  function showCopied() {
+    btn.classList.add('is-copied');
+    if (label) label.textContent = 'Copied';
+    if (copyIcon) copyIcon.setAttribute('hidden', '');
+    if (checkIcon) checkIcon.removeAttribute('hidden');
+    clearTimeout(timer);
+    timer = setTimeout(function () {
+      btn.classList.remove('is-copied');
+      if (label) label.textContent = 'Copy';
+      if (checkIcon) checkIcon.setAttribute('hidden', '');
+      if (copyIcon) copyIcon.removeAttribute('hidden');
+    }, 1800);
+  }
+  function fallbackCopy(text) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); showCopied(); } catch (_) {}
+    document.body.removeChild(ta);
+  }
+  btn.addEventListener('click', function () {
+    var text = btn.getAttribute('data-copy') || '';
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(showCopied, function () {
+        fallbackCopy(text);
+      });
+    } else {
+      fallbackCopy(text);
+    }
+  });
+})();
+</script>
 
 </body>
 </html>
