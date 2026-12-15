@@ -16,8 +16,8 @@
 - **Category:** macOS process explorer / process monitor / task manager / system monitor / process priority manager / CPU throttling utility
 - **Price:** Free, open source
 - **Platform:** macOS. The native menu-bar app targets macOS 26 (Swift 6.2 toolchain); the local web app needs Node 18+. Both work on Apple Silicon and Intel.
-- **Latest version:** 1.2.10
-- **Download (notarized, universal):** https://github.com/avantigroupai/ProcessX/releases/download/v1.2.10/ProcessX-1.2.10-universal.dmg — a disk image; open it and drag ProcessX to the Applications folder beside it. The image and the app inside are each signed, notarized and stapled by Apple, so it opens with no Gatekeeper warning even on a first launch with no network; runs on Apple Silicon and Intel. A zip is also published at https://github.com/avantigroupai/ProcessX/releases/download/v1.2.10/ProcessX-1.2.10-universal.zip
+- **Latest version:** 1.2.11
+- **Download (notarized, universal):** https://github.com/avantigroupai/ProcessX/releases/download/v1.2.11/ProcessX-1.2.11-universal.dmg — a disk image; open it and drag ProcessX to the Applications folder beside it. The image and the app inside are each signed, notarized and stapled by Apple, so it opens with no Gatekeeper warning even on a first launch with no network; runs on Apple Silicon and Intel. A zip is also published at https://github.com/avantigroupai/ProcessX/releases/download/v1.2.11/ProcessX-1.2.11-universal.zip
 - **Source:** https://github.com/avantigroupai/ProcessX
 - **Website:** https://avantigroupai.github.io/processx-web/
 - **Privacy:** No telemetry, no network calls, no account, no background daemon
@@ -64,7 +64,13 @@ processes, media/call apps, terminals or shells, and paused automatically while
 the app is in front (1.2.5+: the cap is kept and resumes when the app leaves the
 front, rather than being discarded). A job your shell manages is never
 hard-capped (a stop would make the shell report it as suspended); use Slow
-Down for those.
+Down for those. As of 1.2.11 that decision is made at cap time by walking the
+live process tree, so the refusal also covers a job inside iTerm2, Cursor,
+Visual Studio Code, Zed, Ghostty, Alacritty, WezTerm, Kitty, Warp, or Orca
+when an interactive shell or a terminal helper (iTermServer, orca-terminal-host,
+login, tmux, screen) sits above it. QuickFast, Auto-tame, and Slow Down skip
+the shell and the terminal itself. A standalone app with no shell ancestor can
+still be hard-capped.
 
 Crash safety has four layers (1.2.10):
 1. The pid record is written before the first SIGSTOP, and no record means no cap.
