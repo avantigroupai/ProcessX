@@ -572,6 +572,9 @@ async function suiteIdentity() {
     const parsed = sample.parsePsLine('  108     1     0   0.0  1234   0 Sat Dec  5 03:12:57 2026     /usr/libexec/logd');
     check(parsed && parsed.pid === 108 && parsed.lstart === 'Sat Dec 5 03:12:57 2026' && parsed.comm === '/usr/libexec/logd',
       'ps line with lstart parses pid, lstart and comm', JSON.stringify(parsed));
+    const neg = sample.parsePsLine('    2     1    -2   0.0   432   0 Sat Dec  5 03:12:57 2026     /usr/sbin/distnoted');
+    check(neg && neg.uid === -2 && neg.pid === 2 && neg.comm === '/usr/sbin/distnoted',
+      'ps line with a negative ruid parses', JSON.stringify(neg));
   
     const sl = spawn('/bin/sleep', ['30']);
     await sleep(200);

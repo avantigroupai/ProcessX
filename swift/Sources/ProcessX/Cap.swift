@@ -105,6 +105,12 @@ struct CapRecord: Codable, Equatable, Identifiable {
 /// This file is not a convenience: it is the recovery record. It is written
 /// *before* the first SIGSTOP so that a crash one instruction later still leaves
 /// something that says which processes need a SIGCONT.
+///
+/// Two ProcessX instances share the file. `write` replaces only this process's
+/// records (matched by `ownerPid` + kernel start time) and leaves every other
+/// owner's records in place. The read-modify-write holds an exclusive `flock`
+/// on a sibling `*.lock` file — `flock` on `caps.json` itself would not survive
+/// the atomic rename `writeAtomically` uses.
 enum CapPersistence {
     /// Redirectable so `--selftest` can exercise the real recovery path against a
     /// throwaway file instead of clobbering the record of a running instance.
@@ -112,26 +118,154 @@ enum CapPersistence {
         SecureIO.processXSupportDirectory().appendingPathComponent("caps.json")
     }()
 
+    private static let zombieStatus: UInt32 = 5 // SZOMB from <sys/proc.h>
+
     /// Returns false when the record did not reach disk. Callers that are about
     /// to SIGSTOP something must not proceed on false: the guardian can only
     /// resume what it can read.
+    ///
+    /// Records owned by this process are replaced. Records owned by anyone else
+    /// — including a dead owner, which `releaseOrphans` or that owner's guardian
+    /// is responsible for — are kept. A bare `write([])` therefore drops our
+    /// caps without wiping a live neighbour's.
     @discardableResult
     static func write(_ records: [CapRecord]) -> Bool {
-        guard let data = try? JSONEncoder().encode(records) else { return false }
-        let parent = url.deletingLastPathComponent()
-        if parent.lastPathComponent == "ProcessX" {
-            SecureIO.ensureDirectory(parent, mode: 0o700)
-        }
-        return SecureIO.writeAtomically(data, to: url, mode: 0o600)
+        guard let ok = withExclusiveLock({ () -> Bool in
+            let existing = readUnlocked()
+            var merged = existing.filter { !isOurRecord($0) }
+            for record in records {
+                merged.removeAll { $0.key == record.key && $0.ownerPid == record.ownerPid }
+                merged.append(record)
+            }
+            return writeUnlocked(merged)
+        }) else { return false }
+        return ok
     }
 
-    static func read() -> [CapRecord] {
+    static func read() -> [CapRecord] { readUnlocked() }
+
+    static func clear() {
+        _ = withExclusiveLock { () -> Bool in
+            try? FileManager.default.removeItem(at: url)
+            return true
+        }
+    }
+
+    /// True only when `ownerPid` plus a non-zero start time still name a live,
+    /// non-zombie process. A pid with no start time is not a live owner: the
+    /// kernel recycles pids, and a match on the number alone would protect a
+    /// stranger's record or, worse, skip resuming a process whose owner is gone.
+    static func ownerIsLive(_ record: CapRecord) -> Bool {
+        guard let pid = record.ownerPid, pid > 0,
+              let sec = record.ownerStartSec, sec > 0 else { return false }
+        let usec = record.ownerStartUsec ?? 0
+        guard let info = processBSDInfo(of: pid), info.pbi_status != zombieStatus else { return false }
+        return UInt64(info.pbi_start_tvsec) == sec && UInt64(info.pbi_start_tvusec) == usec
+    }
+
+    /// Resume and drop records whose owner is not another still-alive ProcessX.
+    /// Live owners' targets are not signalled and their records stay on disk.
+    /// Returns nil when the lock could not be taken — callers must not guess.
+    static func releaseStaleOwners() -> (resumed: Int, kept: Int)? {
+        withExclusiveLock {
+            let existing = readUnlocked()
+            var kept: [CapRecord] = []
+            var resumed = 0
+            for record in existing {
+                if ownerIsLive(record) {
+                    kept.append(record)
+                    continue
+                }
+                resumed += resumeStrandedTargets(of: record)
+            }
+            if kept.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+            } else {
+                _ = writeUnlocked(kept)
+            }
+            return (resumed, kept.count)
+        }
+    }
+
+    /// Guardian path: the parent has exited. Resume that parent's records
+    /// (and legacy records with no owner) and write back everyone else's.
+    static func releaseAfterOwnerExit(parent: pid_t, parentStartSec: UInt64,
+                                     parentStartUsec: UInt64) -> Int? {
+        withExclusiveLock {
+            let existing = readUnlocked()
+            var kept: [CapRecord] = []
+            var resumed = 0
+            for record in existing {
+                if belongsToParent(record, parent: parent, parentStartSec: parentStartSec,
+                                   parentStartUsec: parentStartUsec) {
+                    resumed += resumeStrandedTargets(of: record)
+                } else {
+                    kept.append(record)
+                }
+            }
+            if kept.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+            } else {
+                _ = writeUnlocked(kept)
+            }
+            return resumed
+        }
+    }
+
+    private static func isOurRecord(_ record: CapRecord) -> Bool {
+        guard let info = processBSDInfo(of: getpid()) else { return false }
+        let sec = UInt64(info.pbi_start_tvsec)
+        guard sec > 0, record.ownerPid == getpid(), record.ownerStartSec == sec else { return false }
+        return (record.ownerStartUsec ?? 0) == UInt64(info.pbi_start_tvusec)
+    }
+
+    /// A nil owner is a pre-owner record in the file this guardian was spawned
+    /// to watch, same as before 1.2.11. A matching pid with no start time on
+    /// either side is still this parent: the older guardian invocation did not
+    /// always have a start time to compare.
+    private static func belongsToParent(_ record: CapRecord, parent: pid_t,
+                                        parentStartSec: UInt64, parentStartUsec: UInt64) -> Bool {
+        guard let owner = record.ownerPid else { return true }
+        guard owner == parent else { return false }
+        if parentStartSec == 0 || record.ownerStartSec == nil { return true }
+        return record.ownerStartSec == parentStartSec && record.ownerStartUsec == parentStartUsec
+    }
+
+    private static func lockFileURL() -> URL {
+        url.deletingPathExtension().appendingPathExtension("lock")
+    }
+
+    /// `flock` is not held across `rename`, so the lock lives on a sibling file
+    /// that is never replaced. Nil means the lock could not be acquired and the
+    /// body did not run.
+    private static func withExclusiveLock<T>(_ body: () -> T) -> T? {
+        let parent = url.deletingLastPathComponent()
+        if parent.lastPathComponent == "ProcessX" {
+            _ = SecureIO.ensureDirectory(parent, mode: 0o700)
+        }
+        let fd = lockFileURL().path.withCString { Darwin.open($0, O_RDWR | O_CREAT | O_CLOEXEC, 0o600) }
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { return nil }
+        defer { _ = flock(fd, LOCK_UN) }
+        _ = fchmod(fd, 0o600)
+        return body()
+    }
+
+    private static func readUnlocked() -> [CapRecord] {
         guard let data = try? Data(contentsOf: url),
               let list = try? JSONDecoder().decode([CapRecord].self, from: data) else { return [] }
         return list
     }
 
-    static func clear() { try? FileManager.default.removeItem(at: url) }
+    private static func writeUnlocked(_ records: [CapRecord]) -> Bool {
+        guard let data = try? JSONEncoder().encode(records) else { return false }
+        let parent = url.deletingLastPathComponent()
+        if parent.lastPathComponent == "ProcessX" {
+            _ = SecureIO.ensureDirectory(parent, mode: 0o700)
+        }
+        return SecureIO.writeAtomically(data, to: url, mode: 0o600)
+    }
 }
 
 /// `proc_pidpath` for one pid — the identity check, available outside Sampler.
@@ -209,6 +343,23 @@ enum CapEmergency {
 
     static func install() {
         px_cap_emergency_install()
+    }
+
+    /// Arm the calling thread. 0 on success. Used to cover GCD workers that
+    /// already existed when `install()` ran — the pthread hook only sees
+    /// threads that start afterwards.
+    @discardableResult
+    static func armCallingThread() -> Int32 {
+        px_cap_emergency_thread_altstack()
+    }
+
+    static func callingThreadHasAltStack() -> Bool {
+        px_cap_emergency_thread_has_altstack() != 0
+    }
+
+    /// 1 when a pthread created after `install()` already has an alt stack.
+    static func probeNewThread() -> Int32 {
+        px_cap_emergency_probe_new_thread()
     }
 }
 // MARK: - guardian
@@ -299,24 +450,9 @@ enum CapGuardian {
             }
         }
 
-        var resumed = 0
-        let allRecords = CapPersistence.read()
-        var hasForeignRecords = false
-        for record in allRecords {
-            if let owner = record.ownerPid {
-                let sameOwner = owner == parent &&
-                    (parentStartSec == 0 || record.ownerStartSec == nil ||
-                     (record.ownerStartSec == parentStartSec && record.ownerStartUsec == parentStartUsec))
-                if !sameOwner {
-                    hasForeignRecords = true
-                    continue
-                }
-            }
-            resumed += resumeStrandedTargets(of: record)
-        }
-        if !hasForeignRecords {
-            CapPersistence.clear()
-        }
+        let resumed = CapPersistence.releaseAfterOwnerExit(
+            parent: parent, parentStartSec: parentStartSec, parentStartUsec: parentStartUsec
+        ) ?? 0
         FileHandle.standardError.write(Data("ProcessX cap guardian: resumed \(resumed) process(es)\n".utf8))
         exit(0)
     }
@@ -396,6 +532,16 @@ final class Capper: @unchecked Sendable {
     private static let gain = 0.6
 
     private let queue = DispatchQueue(label: "processx.cap", qos: .userInitiated)
+
+    /// Arm whatever GCD thread is serving `processx.cap`. Idempotent.
+    func armEmergencyAltStack() {
+        queue.sync { _ = CapEmergency.armCallingThread() }
+    }
+
+    /// Self-test: the cap queue's thread has an alt stack after arming.
+    func workerHasAltStack() -> Bool {
+        queue.sync { CapEmergency.callingThreadHasAltStack() }
+    }
     private var caps: [String: LiveCap] = [:]      // queue-confined
     private var generation = 0
     /// Disables App Nap / TAL timer coalescing while at least one cap is active.
@@ -943,11 +1089,15 @@ final class Capper: @unchecked Sendable {
     static func releaseOrphans() {
         let stale = CapPersistence.read()
         guard !stale.isEmpty else { return }
-        var resumed = 0
-        for record in stale {
-            resumed += resumeStrandedTargets(of: record)
+        guard let result = CapPersistence.releaseStaleOwners() else {
+            Audit.log("CAPRESUME startup could not lock caps.json; left it untouched")
+            return
         }
-        CapPersistence.clear()
-        Audit.log("CAPRESUME startup released \(resumed) process(es) left by a previous run")
+        if result.resumed > 0 {
+            Audit.log("CAPRESUME startup released \(result.resumed) process(es) left by a previous run")
+        }
+        if result.kept > 0 {
+            Audit.log("CAPRESUME startup left \(result.kept) cap(s) owned by another live ProcessX")
+        }
     }
 }

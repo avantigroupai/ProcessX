@@ -1,6 +1,8 @@
 #include "CapEmergencyShim.h"
 
 #include <errno.h>
+#include <pthread.h>
+#include <pthread/introspection.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -142,9 +144,15 @@ static void px_cap_emergency_handler(int sig) {
     raise(sig);
 }
 
-int px_cap_emergency_thread_altstack(void) {
+int px_cap_emergency_thread_has_altstack(void) {
     stack_t cur;
-    if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE) && cur.ss_size >= MINSIGSTKSZ) {
+    if (sigaltstack(NULL, &cur) != 0) return 0;
+    if (cur.ss_flags & SS_DISABLE) return 0;
+    return cur.ss_size >= (size_t)MINSIGSTKSZ ? 1 : 0;
+}
+
+int px_cap_emergency_thread_altstack(void) {
+    if (px_cap_emergency_thread_has_altstack()) {
         return 0; /* this thread already has one */
     }
     size_t size = SIGSTKSZ > 65536 ? SIGSTKSZ : 65536;
@@ -162,8 +170,49 @@ int px_cap_emergency_thread_altstack(void) {
     return 0; /* intentionally never freed: the thread may need it until exit */
 }
 
+/*
+ * sigaltstack is per thread. Install on every thread ProcessX starts after
+ * this hook is in place, including GCD workers created later. Chain the
+ * previous hook first so a runtime hook already installed is not dropped.
+ * malloc here is THREAD_START, not signal context.
+ */
+static pthread_introspection_hook_t g_prev_pthread_hook = NULL;
+static _Atomic int g_pthread_hook_on = 0;
+
+static void px_pthread_hook(unsigned int event, pthread_t thread, void *addr, size_t size) {
+    pthread_introspection_hook_t prev = g_prev_pthread_hook;
+    if (prev) prev(event, thread, addr, size);
+    if (event == PTHREAD_INTROSPECTION_THREAD_START) {
+        (void)px_cap_emergency_thread_altstack();
+    }
+}
+
+static void px_install_pthread_hook(void) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&g_pthread_hook_on, &expected, 1)) return;
+    g_prev_pthread_hook = pthread_introspection_hook_install(px_pthread_hook);
+}
+
+struct px_alt_probe { int has; };
+
+static void *px_alt_probe_start(void *arg) {
+    struct px_alt_probe *probe = arg;
+    probe->has = px_cap_emergency_thread_has_altstack();
+    return NULL;
+}
+
+int px_cap_emergency_probe_new_thread(void) {
+    struct px_alt_probe probe;
+    probe.has = 0;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, px_alt_probe_start, &probe) != 0) return -1;
+    if (pthread_join(thread, NULL) != 0) return -1;
+    return probe.has;
+}
+
 void px_cap_emergency_install(void) {
     (void)px_cap_emergency_thread_altstack();
+    px_install_pthread_hook();
     int expected = 0;
     if (!atomic_compare_exchange_strong(&g_installed, &expected, 1)) {
         return;

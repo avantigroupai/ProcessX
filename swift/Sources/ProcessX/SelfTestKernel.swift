@@ -111,21 +111,151 @@ extension SelfTest {
             check("CLI under zsh is a cli group with its job-control shell recorded",
                   g?.kind == .cli && g?.jobControlShell == "zsh", "shell=\(g?.jobControlShell ?? "nil")")
             check("cap refused for a shell's job, steering to Slow Down",
-                  g.map { Policy.capGroupRefusal($0)?.contains("Slow Down") == true } == true,
-                  g.flatMap { Policy.capGroupRefusal($0) } ?? "allowed")
+                  g.map { Policy.capGroupRefusal($0, byPID: m.byPID)?.contains("Slow Down") == true } == true,
+                  g.flatMap { Policy.capGroupRefusal($0, byPID: m.byPID) } ?? "allowed")
             check("the job's children share the refused group",
                   m.byPID[9104]?.groupKey == m.byPID[9103]?.groupKey)
+            check("the node itself is refused, not only the group",
+                  m.byPID[9103].map {
+                      Policy.capIneligibleReason($0, myUID: uid, selfPID: 1, byPID: m.byPID)?.contains("Slow Down") == true
+                  } == true)
 
             let direct = [s(9200, 1, terminal), s(9201, 9200, "/opt/homebrew/bin/node")]
             let m2 = Grouping.build(procs: direct, frontPID: nil, myUID: uid)
             let g2 = m2.byPID[9201].flatMap { m2.group(for: $0.groupKey) }
             check("a session the terminal runs directly (no shell) stays cappable",
-                  g2?.kind == .cli && g2?.jobControlShell == nil && g2.map { Policy.capGroupRefusal($0) == nil } == true)
+                  g2?.kind == .cli && g2?.jobControlShell == nil
+                  && g2.map { Policy.capGroupRefusal($0, byPID: m2.byPID) == nil } == true
+                  && m2.byPID[9201].map { Policy.capIneligibleReason($0, myUID: uid, selfPID: 1, byPID: m2.byPID) == nil } == true)
             let app = [s(9300, 1, "/Applications/Slack.app/Contents/MacOS/Slack")]
             let m3 = Grouping.build(procs: app, frontPID: nil, myUID: uid)
             check("an ordinary app group is unaffected",
-                  m3.groups.first.map { Policy.capGroupRefusal($0) == nil } == true)
+                  m3.groups.first.map { Policy.capGroupRefusal($0, byPID: m3.byPID) == nil } == true)
+
+            // v1.2.11: the refusal is decided from the full sample at cap time.
+            // `jobControlShell` stays nil when a non-shell helper (iTermServer)
+            // or an IDE sits between the terminal and the shell.
+            func rows(_ spec: [(pid_t, pid_t, String)]) -> [ProcSample] {
+                spec.map { s($0.0, $0.1, $0.2) }
+            }
+            func refusal(_ spec: [(pid_t, pid_t, String)], job: pid_t, front: pid_t? = nil) -> (group: String?, per: String?, model: Model) {
+                let model = Grouping.build(procs: rows(spec), frontPID: front, myUID: uid)
+                let g = model.byPID[job].flatMap { model.group(for: $0.groupKey) }
+                let why = g.flatMap { Policy.capGroupRefusal($0, byPID: model.byPID) }
+                let per = model.byPID[job].flatMap {
+                    Policy.capIneligibleReason($0, myUID: uid, selfPID: 1, byPID: model.byPID)
+                }
+                return (why, per, model)
+            }
+            let iterm = "/Applications/iTerm.app/Contents/MacOS/iTerm2"
+            let server = "/Applications/iTerm.app/Contents/MacOS/iTermServer-3.7.7"
+            let itermTree: [(pid_t, pid_t, String)] = [
+                (8100, 1, iterm), (8101, 8100, server), (8102, 8101, "/usr/bin/login"),
+                (8103, 8102, "/bin/zsh"), (8104, 8103, "/opt/homebrew/bin/node"),
+            ]
+            let itermNo = refusal(itermTree, job: 8104)
+            check("iTerm2 → iTermServer → login → zsh → node refuses a hard cap",
+                  itermNo.group?.contains("Slow Down") == true && itermNo.per?.contains("Slow Down") == true,
+                  "group=\(itermNo.group ?? "allowed") per=\(itermNo.per ?? "allowed")")
+            check("iTermServer itself is never SIGSTOP'd",
+                  itermNo.model.byPID[8101].map {
+                      Policy.capIneligibleReason($0, myUID: uid, selfPID: 1, byPID: itermNo.model.byPID) != nil
+                  } == true)
+
+            let cursorNo = refusal([
+                (8200, 1, "/Applications/Cursor.app/Contents/MacOS/Cursor"),
+                (8201, 8200, "/bin/zsh"),
+                (8202, 8201, "/opt/homebrew/bin/node"),
+            ], job: 8202)
+            check("Cursor.app → zsh → node refuses a hard cap",
+                  cursorNo.group?.contains("Slow Down") == true && cursorNo.per?.contains("Slow Down") == true,
+                  "group=\(cursorNo.group ?? "allowed")")
+
+            let codeNo = refusal([
+                (8300, 1, "/Applications/Visual Studio Code.app/Contents/MacOS/Code"),
+                (8301, 8300, "/bin/zsh"),
+                (8302, 8301, "/usr/local/bin/claude"),
+            ], job: 8302)
+            check("Visual Studio Code.app → zsh → claude refuses a hard cap",
+                  codeNo.group?.contains("Slow Down") == true && codeNo.per?.contains("Slow Down") == true,
+                  "group=\(codeNo.group ?? "allowed")")
+
+            let orcaNo = refusal([
+                (8400, 1, "/Applications/Orca Agents.app/Contents/MacOS/Orca Agents"),
+                (8401, 8400, "/Applications/Orca Agents.app/Contents/MacOS/orca-terminal-host"),
+                (8402, 8401, "/bin/zsh"),
+                (8403, 8402, "/opt/homebrew/bin/node"),
+            ], job: 8403)
+            check("Orca Agents → orca-terminal-host → zsh → node refuses a hard cap",
+                  orcaNo.group?.contains("Slow Down") == true && orcaNo.per?.contains("Slow Down") == true,
+                  "group=\(orcaNo.group ?? "allowed")")
+            check("orca-terminal-host itself is never SIGSTOP'd",
+                  orcaNo.model.byPID[8401].map {
+                      Policy.isNeverHardCap($0.path) && Policy.capIneligibleReason($0, myUID: uid, selfPID: 1) != nil
+                  } == true)
+
+            let zedNo = refusal([
+                (8500, 1, "/Applications/Zed.app/Contents/MacOS/Zed"),
+                (8501, 8500, "/bin/zsh"),
+                (8502, 8501, "/opt/homebrew/bin/node"),
+            ], job: 8502)
+            check("Zed.app → zsh → node refuses a hard cap",
+                  zedNo.group?.contains("Slow Down") == true,
+                  "group=\(zedNo.group ?? "allowed")")
+
+            for (name, path) in [
+                ("Warp", "/Applications/Warp.app/Contents/MacOS/Warp"),
+                ("Alacritty", "/Applications/Alacritty.app/Contents/MacOS/Alacritty"),
+                ("kitty", "/Applications/kitty.app/Contents/MacOS/kitty"),
+                ("WezTerm", "/Applications/WezTerm.app/Contents/MacOS/wezterm-gui"),
+                ("Ghostty", "/Applications/Ghostty.app/Contents/MacOS/Ghostty"),
+            ] {
+                let no = refusal([
+                    (8600, 1, path), (8601, 8600, "/bin/zsh"), (8602, 8601, "/opt/homebrew/bin/node"),
+                ], job: 8602)
+                check("\(name) → zsh → node refuses a hard cap",
+                      no.group?.contains("Slow Down") == true, "group=\(no.group ?? "allowed")")
+                check("auto-tame skips the \(name) binary",
+                      no.model.byPID[8600].map { Policy.skipsAutomaticThrottle($0, model: no.model) } == true)
+            }
+
+            let chrome = refusal([
+                (8700, 1, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                (8701, 8700, "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper"),
+            ], job: 8701)
+            check("a browser helper with no shell ancestor stays cappable",
+                  chrome.group == nil && chrome.per == nil,
+                  "group=\(chrome.group ?? "nil") per=\(chrome.per ?? "nil")")
+            let batch = refusal([(8800, 1, "/usr/bin/yes")], job: 8800)
+            check("a standalone batch worker with no shell ancestor stays cappable",
+                  batch.group == nil && batch.per == nil,
+                  "group=\(batch.group ?? "nil") per=\(batch.per ?? "nil")")
+
+            let front = refusal(itermTree, job: 8104, front: 8100)
+            check("QuickFast/auto-tame skip a job in the front terminal",
+                  front.model.byPID[8104].map { Policy.skipsAutomaticThrottle($0, model: front.model) } == true)
+            check("QuickFast/auto-tame skip the shell and iTermServer",
+                  front.model.byPID[8103].map { Policy.skipsAutomaticThrottle($0, model: front.model) } == true
+                  && front.model.byPID[8101].map { Policy.skipsAutomaticThrottle($0, model: front.model) } == true)
+            let back = refusal(itermTree, job: 8104, front: nil)
+            check("a background terminal job can still be Slowed (not hard-capped)",
+                  back.model.byPID[8104].map { !Policy.skipsAutomaticThrottle($0, model: back.model) } == true
+                  && back.model.byPID[8103].map { Policy.skipsAutomaticThrottle($0, model: back.model) } == true)
+            check("a background browser helper can still be QuickFast'd",
+                  chrome.model.byPID[8701].map { !Policy.skipsAutomaticThrottle($0, model: chrome.model) } == true)
         }
+
+        // ------------------------------------------------------------------- M1
+        print("\n[alt stack] long-lived queues and new threads have an emergency stack (M1)")
+        CapEmergency.install()
+        check("the installing thread has an alt stack", CapEmergency.callingThreadHasAltStack())
+        check("a pthread created after install already has an alt stack",
+              CapEmergency.probeNewThread() == 1, "probe=\(CapEmergency.probeNewThread())")
+        let altCapper = Capper()
+        altCapper.armEmergencyAltStack()
+        check("processx.cap worker has an alt stack", altCapper.workerHasAltStack())
+        Audit.armEmergencyAltStack()
+        check("processx.audit worker has an alt stack", Audit.workerHasAltStack())
 
         // ------------------------------------------------------------------ P1-2
         print("\n[guardian name] killall/pkill ProcessX must not take the guardian down (P1-2)")
@@ -443,6 +573,120 @@ extension SelfTest {
             check("~200 KB of output parses instead of timing out",
                   out.errorMessage == nil && out.findings.count == 3001,
                   "findings=\(out.findings.count) err=\(out.errorMessage ?? "nil") in \(String(format: "%.1f", secs))s")
+        }
+
+        // -------------------------------------------------------------------- M2
+        print("\n[asys pipe cap] overrun is killed, closed, and not parsed (M2)")
+        do {
+            let started = Date()
+            let flood = SystemIntegrations.runDevScanSync(
+                executable: "/bin/sh", arguments: ["-c", "head -c 9000000 /dev/zero"], timeoutSeconds: 8)
+            let secs = Date().timeIntervalSince(started)
+            check("output over 8 MiB is refused and not parsed",
+                  flood.findings.isEmpty && flood.errorMessage?.contains("8 MiB") == true && secs < 5,
+                  "err=\(flood.errorMessage ?? "nil") in \(String(format: "%.2f", secs))s")
+
+            let pidfile = workDir.appendingPathComponent("m2-ignore-term.pid")
+            let script = """
+            trap '' TERM
+            echo $$ > '\(pidfile.path)'
+            while :; do :; done
+            """
+            let t0 = Date()
+            let timed = SystemIntegrations.runDevScanSync(
+                executable: "/bin/sh", arguments: ["-c", script], timeoutSeconds: 0.6)
+            let elapsed = Date().timeIntervalSince(t0)
+            let pidText = (try? String(contentsOf: pidfile, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let pid = pid_t(pidText) ?? -1
+            let alive = pid > 0 && kill(pid, 0) == 0
+            check("a scan that ignores SIGTERM is SIGKILL'd and the readers return",
+                  timed.findings.isEmpty && timed.errorMessage?.contains("timed out") == true
+                  && !alive && elapsed < 3,
+                  "err=\(timed.errorMessage ?? "nil") alive=\(alive) pid=\(pid) in \(String(format: "%.2f", elapsed))s")
+            if alive { _ = kill(pid, SIGKILL) }
+        }
+
+        // -------------------------------------------------------------------- M4
+        print("\n[caps.json owners] a live neighbour is not resumed or clobbered (M4)")
+        do {
+            let owner = sleeper("30"), victim = sleeper("30"), bareVictim = sleeper("30")
+            try owner.run(); try victim.run(); try bareVictim.run()
+            Thread.sleep(forTimeInterval: 0.2)
+            defer {
+                for p in [owner, victim, bareVictim] {
+                    _ = kill(p.processIdentifier, SIGCONT)
+                    p.terminate()
+                }
+                CapPersistence.url = savedCapsURL
+            }
+            let opid = owner.processIdentifier
+            let oinfo = processBSDInfo(of: opid)
+            let vpid = victim.processIdentifier
+            let vinfo = processBSDInfo(of: vpid)
+            let bpid = bareVictim.processIdentifier
+            let binfo = processBSDInfo(of: bpid)
+            _ = kill(vpid, SIGSTOP)
+            _ = kill(bpid, SIGSTOP)
+            Thread.sleep(forTimeInterval: 0.1)
+            let file = workDir.appendingPathComponent("caps-m4.json")
+            CapPersistence.url = file
+            func tgt(_ pid: pid_t, _ info: proc_bsdinfo?) -> CapTarget {
+                CapTarget(pid: pid, path: executablePath(of: pid) ?? "/bin/sleep",
+                          startedAtSec: info.map { UInt64($0.pbi_start_tvsec) } ?? 0,
+                          startedAtUsec: info.map { UInt64($0.pbi_start_tvusec) } ?? 0)
+            }
+            let foreign = CapRecord(
+                key: "m4-foreign", name: "sleep", percent: 10, targets: [tgt(vpid, vinfo)], at: Date(),
+                ownerPid: opid,
+                ownerStartSec: oinfo.map { UInt64($0.pbi_start_tvsec) },
+                ownerStartUsec: oinfo.map { UInt64($0.pbi_start_tvusec) },
+                stoppedByUs: [vpid])
+            check("foreign record reaches disk", CapPersistence.write([foreign]))
+            check("owner with a matching start time counts as live", CapPersistence.ownerIsLive(foreign))
+            Capper.releaseOrphans()
+            check("live owner's target stays stopped", stopped(vpid))
+            check("live owner's record stays in caps.json",
+                  CapPersistence.read().contains { $0.key == "m4-foreign" })
+            let meInfo = processBSDInfo(of: getpid())
+            let ours = CapRecord(
+                key: "m4-ours", name: "ours", percent: 10, targets: [], at: Date(),
+                ownerPid: getpid(),
+                ownerStartSec: meInfo.map { UInt64($0.pbi_start_tvsec) },
+                ownerStartUsec: meInfo.map { UInt64($0.pbi_start_tvusec) })
+            check("our write keeps the other owner's record", CapPersistence.write([ours]))
+            let merged = CapPersistence.read()
+            check("merge has both owners",
+                  merged.contains { $0.key == "m4-foreign" } && merged.contains { $0.key == "m4-ours" },
+                  "keys=\(merged.map(\.key))")
+            check("write([]) drops only our records", CapPersistence.write([]))
+            let afterEmpty = CapPersistence.read()
+            check("neighbour remains and ours is gone",
+                  afterEmpty.contains { $0.key == "m4-foreign" } && !afterEmpty.contains { $0.key == "m4-ours" },
+                  "keys=\(afterEmpty.map(\.key))")
+            let lockPath = file.deletingPathExtension().appendingPathExtension("lock").path
+            check("caps lock file is mode 0600", SecureIO.mode(of: lockPath) == 0o600,
+                  String(SecureIO.mode(of: lockPath) ?? 0, radix: 8))
+
+            let bare = CapRecord(
+                key: "m4-bare", name: "bare", percent: 10, targets: [tgt(bpid, binfo)], at: Date(),
+                ownerPid: opid, ownerStartSec: nil, ownerStartUsec: nil, stoppedByUs: [bpid])
+            check("a pid with no start time is not a live owner", !CapPersistence.ownerIsLive(bare))
+            check("bare-pid record is stored beside the live one", CapPersistence.write([bare]))
+            Capper.releaseOrphans()
+            check("bare-pid owner's target is resumed", !stopped(bpid))
+            check("live owner is still protected after that release",
+                  stopped(vpid) && CapPersistence.read().contains { $0.key == "m4-foreign" }
+                  && !CapPersistence.read().contains { $0.key == "m4-bare" })
+
+            owner.terminate()
+            owner.waitUntilExit()
+            Capper.releaseOrphans()
+            check("dead owner's target is resumed", !stopped(vpid))
+            check("dead owner's record is dropped",
+                  !CapPersistence.read().contains { $0.key == "m4-foreign" })
+        } catch {
+            check("caps.json owner merge", false, "\(error)")
         }
     }
 }

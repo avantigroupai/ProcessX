@@ -30,6 +30,14 @@ void px_cap_emergency_install(void);
 /// Returns 0 on success.
 int px_cap_emergency_thread_altstack(void);
 
+/// 1 when the calling thread already has an adequate alternate signal stack.
+int px_cap_emergency_thread_has_altstack(void);
+
+/// Self-test only: start a fresh pthread after the introspection hook is
+/// installed and return 1 when that thread already has an alt stack (the hook
+/// armed it) . Returns -1 if the thread could not be created.
+int px_cap_emergency_probe_new_thread(void);
+
 /// Self-test only: deliberately overflow the calling thread's stack.
 void px_cap_test_stack_overflow(void);
 

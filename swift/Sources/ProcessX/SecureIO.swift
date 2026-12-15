@@ -50,18 +50,27 @@ enum SecureIO {
         return true
     }
 
-    /// Open `path` for append. `O_NOFOLLOW` rejects a symlink. Returns -1 on failure.
+    /// Open `path` for append. `O_NOFOLLOW` rejects a symlink. `O_NONBLOCK`
+    /// keeps a FIFO from blocking in `open` when nobody is reading (and from
+    /// blocking when somebody is). After the open, the inode must be a regular
+    /// file — a FIFO that passed `open` is closed and rejected. `O_NONBLOCK`
+    /// is then cleared so a normal append does not return `EAGAIN`.
+    /// Returns -1 on failure.
     static func openAppendNoFollow(_ path: String, mode: mode_t = 0o600) -> Int32 {
         var lst = stat()
         if lstat(path, &lst) == 0, (lst.st_mode & S_IFMT) == S_IFLNK {
             return -1
         }
-        let fd = Darwin.open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode)
+        let fd = Darwin.open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, mode)
         guard fd >= 0 else { return -1 }
         var st = stat()
         guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             Darwin.close(fd)
             return -1
+        }
+        let flags = fcntl(fd, F_GETFL)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
         }
         _ = fchmod(fd, mode)
         return fd

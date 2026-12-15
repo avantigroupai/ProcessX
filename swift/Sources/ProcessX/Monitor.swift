@@ -279,6 +279,11 @@ final class Monitor: ObservableObject {
         // died holding, and arm the handlers that resume on the way out.
         Capper.releaseOrphans()
         CapEmergency.install()
+        // sigaltstack is per thread. install() arms the calling thread and a
+        // pthread hook for threads that start later; these queues may already
+        // have a GCD worker from before the hook, so arm them explicitly.
+        capper.armEmergencyAltStack()
+        Audit.armEmergencyAltStack()
         capper.onPersistFailure = { [weak self] message in
             MainActor.assumeIsolated {
                 self?.lastMessage = message
@@ -500,6 +505,10 @@ final class Monitor: ObservableObject {
         for pid in pids {
             guard let p = model.byPID[pid] else { continue }
             if store.record(pid) != nil { continue }
+            if Policy.isInteractiveSessionBinary(p) {
+                refusals.append("\(p.name): slowing the shell or terminal would lag the session you're typing in")
+                continue
+            }
             if let why = Policy.ineligibleReason(p, manual: manual, myUID: myUID, selfPID: selfPID) {
                 refusals.append("\(p.name): \(why)")
                 continue
@@ -608,10 +617,10 @@ final class Monitor: ObservableObject {
     func capRefusal(_ g: ProcGroup) -> String? {
         if model.isFront(g.key) { return "it's the app you're using" }
         if g.isCritical || !g.actionable { return "it's a protected system process" }
-        if let why = Policy.capGroupRefusal(g) { return why }
+        if let why = Policy.capGroupRefusal(g, byPID: model.byPID) { return why }
         if capTargets(g).isEmpty {
             let first = g.procs.compactMap {
-                Policy.capIneligibleReason($0, myUID: myUID, selfPID: selfPID)
+                Policy.capIneligibleReason($0, myUID: myUID, selfPID: selfPID, byPID: model.byPID)
             }.first
             return first ?? "nothing in it can be suspended"
         }
@@ -624,7 +633,8 @@ final class Monitor: ObservableObject {
         g.procs
             .filter {
                 Policy.capIneligibleReason($0, myUID: myUID, selfPID: selfPID,
-                                           alreadyCapped: ours.contains($0.pid)) == nil
+                                           alreadyCapped: ours.contains($0.pid),
+                                           byPID: model.byPID) == nil
             }
             .map { CapTarget(pid: $0.pid, path: $0.path, startedAtSec: $0.startedAt, startedAtUsec: $0.startedAtUsec) }
     }
@@ -880,6 +890,7 @@ final class Monitor: ObservableObject {
         model.byPID.values.filter { p in
             guard store.record(p.pid) == nil else { return false }
             guard !model.isFront(p.groupKey) else { return false }   // never the app you're using
+            guard !Policy.skipsAutomaticThrottle(p, model: model) else { return false }
             guard Policy.ineligibleReason(p, manual: false, myUID: myUID, selfPID: selfPID) == nil else { return false }
             let groupName = model.group(for: p.groupKey)?.name ?? ""
             let hay = p.path + " " + groupName
@@ -938,6 +949,7 @@ final class Monitor: ObservableObject {
                 && !model.isFront(p.groupKey)
                 && store.record(p.pid) == nil
                 && !cooling
+                && !Policy.skipsAutomaticThrottle(p, model: model)
                 && Policy.ineligibleReason(p, manual: false, myUID: myUID, selfPID: selfPID) == nil
             guard hot else { hotStreak[p.pid] = nil; continue }
             let streak = (hotStreak[p.pid] ?? 0) + 1

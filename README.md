@@ -25,7 +25,7 @@ brew install --cask avantigroupai/tap/processx
 
 ### 2. Direct Notarized `.dmg` (macOS 26+, Apple Silicon & Intel)
 
-Download [`ProcessX-1.2.10-universal.dmg`](https://github.com/avantigroupai/ProcessX/releases/download/v1.2.10/ProcessX-1.2.10-universal.dmg) from [GitHub Releases](https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.10) and drag `ProcessX.app` to `/Applications`.
+Download [`ProcessX-1.2.11-universal.dmg`](https://github.com/avantigroupai/ProcessX/releases/download/v1.2.11/ProcessX-1.2.11-universal.dmg) from [GitHub Releases](https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.11) and drag `ProcessX.app` to `/Applications`.
 
 ## Why no other macOS tool can do a CPU cap like ProcessX
 
@@ -219,7 +219,7 @@ node qa/qa.mjs --only=sec # only the security suites
 
 A zero-dependency harness ([`qa/qa.mjs`](qa/qa.mjs)) that spins up its own server
 on a private port with an isolated state file (never touching your real
-`.processx-state.json`) and runs 214 checks across these areas:
+`.processx-state.json`) and runs 215 checks across these areas:
 
 - **API contract** — snapshot / config shape, cache headers, 404s, static serving.
 - **CSRF** — the full `Sec-Fetch-Site` / `Origin` / `Content-Type` matrix across

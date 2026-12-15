@@ -127,12 +127,21 @@ enum SystemIntegrations {
                        timeoutSeconds: timeoutSeconds)
     }
 
+    /// Both pipes are capped. A hostile or runaway scanner must not pin an
+    /// unbounded `Data` on the utility queue. 8 MiB is far above a real dev-scan
+    /// (the self-test fixture is ~200 KB) and far below "fill the machine".
+    static let maxScanBytes = 8 * 1024 * 1024
+
     /// Run a dev-scan style command and parse its JSON.
     ///
     /// Both pipes are drained on their own threads *while* the child runs. Waiting
     /// for exit first and reading afterwards deadlocks as soon as the child writes
     /// more than the pipe buffer (16–64 KiB): it blocks in write(2), we block on
     /// its exit, and the scan "times out" with a misleading message.
+    ///
+    /// On timeout the child is SIGTERM'd, then SIGKILL'd if it is still alive,
+    /// and both read ends are closed so the drainers unblock. Output past
+    /// `maxScanBytes` is the same kind of failure: the partial JSON is not parsed.
     static func runDevScanSync(executable: String, arguments: [String],
                                timeoutSeconds: TimeInterval) -> AsysScanOutput {
         let proc = Process()
@@ -143,8 +152,8 @@ enum SystemIntegrations {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        let done = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in done.signal() }
+        let gate = ScanStopGate()
+        proc.terminationHandler = { _ in gate.signal("exit") }
 
         do {
             try proc.run()
@@ -152,27 +161,38 @@ enum SystemIntegrations {
             return AsysScanOutput(findings: [], elapsedSecs: 0, errorMessage: "Failed to launch asys: \(error.localizedDescription)")
         }
 
-        final class Box: @unchecked Sendable { var data = Data() }
-        let out = Box(), err = Box()
+        let out = ScanPipeBox(), err = ScanPipeBox()
         let drained = DispatchGroup()
-        for (handle, box) in [(outPipe.fileHandleForReading, out), (errPipe.fileHandleForReading, err)] {
+        let outHandle = outPipe.fileHandleForReading
+        let errHandle = errPipe.fileHandleForReading
+        for (handle, box) in [(outHandle, out), (errHandle, err)] {
             drained.enter()
             DispatchQueue.global(qos: .utility).async {
-                box.data = handle.readDataToEndOfFile()
+                drainCapped(handle, into: box, gate: gate, limit: maxScanBytes)
                 drained.leave()
             }
         }
 
-        if done.wait(timeout: .now() + timeoutSeconds) == .timedOut {
-            proc.terminate()
-            // The readers finish once the child's ends of the pipes close.
-            _ = drained.wait(timeout: .now() + 2)
-            return AsysScanOutput(findings: [], elapsedSecs: timeoutSeconds, errorMessage: "asys dev-scan timed out after \(Int(timeoutSeconds))s.")
+        let handles = [outHandle, errHandle]
+        if !gate.wait(timeout: .now() + timeoutSeconds) {
+            stopScanProcess(proc, handles: handles, drained: drained)
+            return AsysScanOutput(findings: [], elapsedSecs: timeoutSeconds,
+                                 errorMessage: "asys dev-scan timed out after \(Int(timeoutSeconds))s.")
+        }
+        if gate.kind == "truncated" || out.truncated || err.truncated {
+            stopScanProcess(proc, handles: handles, drained: drained)
+            return AsysScanOutput(findings: [], elapsedSecs: 0,
+                                 errorMessage: "asys dev-scan output exceeded 8 MiB.")
         }
         // A grandchild that inherited the pipe can hold it open past the exit;
-        // don't hang on it forever.
+        // don't hang on it forever. Closing our read ends unblocks the drainers.
         if drained.wait(timeout: .now() + 5) == .timedOut {
+            stopScanProcess(proc, handles: handles, drained: drained)
             return AsysScanOutput(findings: [], elapsedSecs: 0, errorMessage: "asys dev-scan output did not close.")
+        }
+        if out.truncated || err.truncated {
+            return AsysScanOutput(findings: [], elapsedSecs: 0,
+                                 errorMessage: "asys dev-scan output exceeded 8 MiB.")
         }
 
         if let parsed = parseAsysDevScanJSON(out.data) {
@@ -183,4 +203,83 @@ enum SystemIntegrations {
         let msg = errStr.isEmpty ? "Could not parse asys dev-scan output." : errStr
         return AsysScanOutput(findings: [], elapsedSecs: 0, errorMessage: msg)
     }
+
+    /// Read until EOF or `limit`. One extra byte past the limit marks the pipe
+    /// truncated so a scan that ends exactly on the cap still parses.
+    private static func drainCapped(_ handle: FileHandle, into box: ScanPipeBox,
+                                    gate: ScanStopGate, limit: Int) {
+        var total = 0
+        while total < limit {
+            let chunk = handle.readData(ofLength: 64 * 1024)
+            if chunk.isEmpty { return }
+            let room = limit - total
+            if chunk.count > room {
+                box.data.append(chunk.prefix(room))
+                box.truncated = true
+                gate.signal("truncated")
+                return
+            }
+            box.data.append(chunk)
+            total += chunk.count
+        }
+        if total >= limit {
+            let extra = handle.readData(ofLength: 1)
+            if !extra.isEmpty {
+                box.truncated = true
+                gate.signal("truncated")
+            }
+        }
+    }
+
+    /// SIGTERM, then SIGKILL if the child ignores it, then close the read ends
+    /// so a blocked `read` returns. The drain group is waited so this function
+    /// does not leave a utility thread stuck in a pipe.
+    private static func stopScanProcess(_ proc: Process, handles: [FileHandle], drained: DispatchGroup) {
+        if proc.isRunning {
+            proc.terminate()
+            let termDeadline = Date().addingTimeInterval(0.4)
+            while proc.isRunning && Date() < termDeadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if proc.isRunning {
+                _ = kill(proc.processIdentifier, SIGKILL)
+                let killDeadline = Date().addingTimeInterval(0.5)
+                while proc.isRunning && Date() < killDeadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            }
+        }
+        for handle in handles {
+            try? handle.close()
+        }
+        _ = drained.wait(timeout: .now() + 2)
+    }
+}
+
+/// First signal wins: process exit, or a reader that crossed the byte cap.
+private final class ScanStopGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let sem = DispatchSemaphore(value: 0)
+    private var fired = false
+    private(set) var kind = "none"
+
+    func signal(_ kind: String) {
+        lock.lock()
+        let first = !fired
+        if first {
+            fired = true
+            self.kind = kind
+        }
+        lock.unlock()
+        if first { sem.signal() }
+    }
+
+    func wait(timeout: DispatchTime) -> Bool {
+        sem.wait(timeout: timeout) == .success
+    }
+}
+
+private final class ScanPipeBox: @unchecked Sendable {
+    var data = Data()
+    var truncated = false
 }

@@ -46,11 +46,11 @@
       "processorRequirements": "Apple Silicon or Intel",
       "description": "Free, open-source macOS process explorer and priority monitor. Shows live CPU, GPU and memory, groups processes per app the way Activity Monitor does, expands browser tabs and renderer processes, diagnoses idle Claude Code, Cursor or Codex CPU burn, and moves CPU hogs into the macOS background resource band with one click — fully reversible, no admin rights, no telemetry. Ships as a native Swift menu-bar app and as a zero-dependency local web app.",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
-      "downloadUrl": "https://github.com/avantigroupai/ProcessX/releases/download/v1.2.10/ProcessX-1.2.10-universal.dmg",
-      "installUrl": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.10",
-      "releaseNotes": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.10",
+      "downloadUrl": "https://github.com/avantigroupai/ProcessX/releases/download/v1.2.11/ProcessX-1.2.11-universal.dmg",
+      "installUrl": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.11",
+      "releaseNotes": "https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.11",
       "screenshot": "https://avantigroupai.github.io/processx-web/img/processx-1.2.6.jpg",
-      "softwareVersion": "1.2.10",
+      "softwareVersion": "1.2.11",
       "datePublished": "2026-09-18",
       "dateModified": "2026-10-17",
       "isAccessibleForFree": true,
@@ -445,9 +445,9 @@
       <span><span class="c"># 1. Install via Homebrew (macOS 26+, Apple Silicon &amp; Intel)</span><br>brew install --cask avantigroupai/tap/processx</span>
     </div>
     <div class="hero-cta">
-      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.10/ProcessX-1.2.10-universal.dmg">
+      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.11/ProcessX-1.2.11-universal.dmg">
         <svg class="icon" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M12 3v12m0 0l-4-4m4 4l4-4M5 21h14"/></svg>
-        Download .dmg (v1.2.10)
+        Download .dmg (v1.2.11)
       </a>
       <a class="btn btn-ghost" href="why-prio-darwin-bg/">
         <svg class="icon" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M9 18l6-6-6-6"/></svg>
@@ -677,7 +677,7 @@ cp -R build/ProcessX.app /Applications/</div>
         <h3><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01"/></svg> Zero-dependency web app</h3>
         <p style="margin-bottom:20px">A single Node file with <strong>no npm dependencies</strong>, serving a local dashboard on <span class="mono">127.0.0.1:4747</span>. Handy on machines you don't want to build Swift on, and the reason the security model below exists.</p>
         <div class="codeblock" style="max-width:none">node server.js   <span class="c"># → http://localhost:4747</span>
-npm test         <span class="c"># 214 checks</span></div>
+npm test         <span class="c"># 215 checks</span></div>
       </div>
     </div>
   </div>
@@ -801,7 +801,7 @@ npm test         <span class="c"># 214 checks</span></div>
         <div class="num">Phase 1</div>
         <h3>Build the harness first</h3>
         <p>Before any hardening, a zero-dependency harness was written that spins up its own server on a private port with an isolated state file, so tests could never touch a real machine's throttles. Everything after this is measured, not asserted.</p>
-        <div class="agents"><svg class="icon" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11"/></svg> 214 checks, twelve suites</div>
+        <div class="agents"><svg class="icon" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11"/></svg> 215 checks, twelve suites</div>
       </div>
       <div class="step">
         <div class="num">Phase 2</div>
@@ -883,9 +883,9 @@ npm test         <span class="c"># 214 checks</span></div>
     <h2>Get your Mac back.</h2>
     <p>Free and open source. No installer, no admin rights, no telemetry — and every change it makes is one click away from being undone.</p>
     <div class="cta-actions">
-      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.10/ProcessX-1.2.10-universal.dmg">
+      <a class="btn btn-primary" href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.11/ProcessX-1.2.11-universal.dmg">
         <svg class="icon" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M12 3v12m0 0l-4-4m4 4l4-4M5 21h14"/></svg>
-        Download ProcessX 1.2.10
+        Download ProcessX 1.2.11
       </a>
       <a class="btn btn-ghost" href="https://github.com/avantigroupai/ProcessX">Source on GitHub</a>
       <a class="btn btn-ghost" href="https://github.com/avantigroupai/ProcessX/issues">Report an issue</a>
@@ -897,7 +897,7 @@ npm test         <span class="c"># 214 checks</span></div>
       <div class="codeblock" style="margin-top:12px">brew install --cask avantigroupai/tap/processx</div>
 
       <h3 style="margin-top:32px">2. Direct Notarized Disk Image (.dmg)</h3>
-      <p><a href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.10/ProcessX-1.2.10-universal.dmg">Download the notarized disk image</a> — universal (Apple Silicon and Intel). Open it and drag ProcessX to the Applications folder beside it. The image is itself signed, notarized and stapled, and so is the app inside, so it opens with no Gatekeeper warning even on a first launch with no network. Requires macOS 26. <a href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.10/ProcessX-1.2.10-universal.zip">A zip is also available.</a></p>
+      <p><a href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.11/ProcessX-1.2.11-universal.dmg">Download the notarized disk image</a> — universal (Apple Silicon and Intel). Open it and drag ProcessX to the Applications folder beside it. The image is itself signed, notarized and stapled, and so is the app inside, so it opens with no Gatekeeper warning even on a first launch with no network. Requires macOS 26. <a href="https://github.com/avantigroupai/ProcessX/releases/download/v1.2.11/ProcessX-1.2.11-universal.zip">A zip is also available.</a></p>
       <p style="margin-top:16px">Or build it yourself with a Swift 6.2 toolchain — <span class="mono">bundle.sh</span> produces the same universal bundle, signed with whatever identity you have:</p>
       <div class="codeblock" style="margin-top:16px">git clone <span class="p">https://github.com/avantigroupai/ProcessX.git</span>
 cd ProcessX/swift <span class="c">&amp;&amp;</span> ./bundle.sh

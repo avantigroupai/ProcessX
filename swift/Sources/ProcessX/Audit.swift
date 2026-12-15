@@ -49,6 +49,17 @@ enum Audit {
         queue.sync {}
     }
 
+    /// `processx.audit` is long-lived. Give its worker the emergency alt stack
+    /// even if the thread was pooled before `CapEmergency.install()`.
+    static func armEmergencyAltStack() {
+        queue.sync { _ = CapEmergency.armCallingThread() }
+    }
+
+    /// Self-test: the audit queue's thread has an alt stack after arming.
+    static func workerHasAltStack() -> Bool {
+        queue.sync { CapEmergency.callingThreadHasAltStack() }
+    }
+
     /// Append with `O_NOFOLLOW | O_APPEND`. A symlink at the log path is rejected.
     @discardableResult
     static func appendNoFollow(_ line: String) -> Bool {

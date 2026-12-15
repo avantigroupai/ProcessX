@@ -79,21 +79,124 @@ enum Policy {
         return nil
     }
 
+    /// Basename with a leading `-` removed (`-zsh` → `zsh`), matching `ps`.
+    static func strippedBase(_ nameOrPath: String) -> String {
+        var b = (nameOrPath as NSString).lastPathComponent
+        if b.hasPrefix("-") { b.removeFirst() }
+        return b
+    }
+
+    /// `iTermServer-3.7.7`, `orca-terminal-host`, and the same names with a path
+    /// or a leading dash. These sit between the terminal app and the shell, so
+    /// they are not in `Policy.shells` and not inside `Something.app/`, but
+    /// SIGSTOP on them freezes every session they host.
+    static func isTerminalHelperName(_ nameOrPath: String) -> Bool {
+        let b = strippedBase(nameOrPath).lowercased()
+        if b == "orca-terminal-host" { return true }
+        if b.hasPrefix("itermserver") { return true }
+        return false
+    }
+
+    /// A process we must never SIGSTOP: a shell, a terminal, ssh, sudo, or a
+    /// terminal helper. Descendants are refused separately — the helper itself
+    /// has to be in this set or the duty cycle stops `iTermServer` directly.
+    static func isNeverHardCap(_ nameOrPath: String) -> Bool {
+        let base = strippedBase(nameOrPath)
+        if neverCap.contains(nameOrPath) || neverCap.contains(base) { return true }
+        if isTerminalHelperName(nameOrPath) { return true }
+        return false
+    }
+
+    /// Interactive shell (`Policy.shells`, which includes login/tmux/screen) or
+    /// a terminal helper. An ancestor in this set is a session holder: SIGSTOP
+    /// of a descendant makes the holder take the tty back.
+    static func isSessionHolder(_ p: ProcSample) -> Bool {
+        if shells.contains(strippedBase(p.name)) || shells.contains(strippedBase(p.path)) { return true }
+        if isTerminalHelperName(p.name) || isTerminalHelperName(p.path) { return true }
+        return false
+    }
+
+    /// The terminal emulator, its helper, or the shell the user is typing into.
+    /// QuickFast, auto-tame, and Slow Down must not deprioritise these. A job
+    /// under them (node, claude) is a different process and stays eligible.
+    static func isInteractiveSessionBinary(_ p: ProcSample) -> Bool {
+        let names = [p.name, strippedBase(p.name), strippedBase(p.path)]
+        for n in names {
+            if shells.contains(n) || terminals.contains(n) || isTerminalHelperName(n) { return true }
+        }
+        if let app = Grouping.appName(of: p.path), terminals.contains(app) { return true }
+        return false
+    }
+
+    /// Walk `ppid` through the full live sample, not just the group's own
+    /// `procs`. Returns the session-holder ancestor, or nil. Caps the walk at
+    /// 40 hops and stops on a cycle, the same bound `Grouping` uses.
+    static func sessionHolderAncestor(of p: ProcSample, byPID: [pid_t: ProcSample]) -> ProcSample? {
+        var cur = p.ppid
+        var seen = Set<pid_t>()
+        var hops = 0
+        while hops < 40, cur > 1, seen.insert(cur).inserted, let parent = byPID[cur] {
+            if isSessionHolder(parent) { return parent }
+            cur = parent.ppid
+            hops += 1
+        }
+        return nil
+    }
+
+    private static func slowDownMessage(_ holder: String) -> String {
+        "it's a job of \(holder) in your terminal — a hard cap would make \(holder) "
+            + "suspend it. Use Slow Down instead"
+    }
+
     /// Why a whole *group* may not be capped, beyond its processes' own
     /// eligibility, or nil if it may.
     ///
-    /// A terminal-hosted CLI session that is a shell's job is refused: the shell
-    /// waits on its foreground job with `WUNTRACED`, so the first SIGSTOP of a
-    /// duty cycle makes it print "suspended", take the terminal back and leave
-    /// the job in the background — where a TUI (Claude Code, Codex, an editor)
-    /// then stops itself on `SIGTTOU`/`SIGTTIN` and stays stopped until you type
-    /// `fg`. Slow Down (`PRIO_DARWIN_BG`) has no job-control side effects.
-    static func capGroupRefusal(_ g: ProcGroup) -> String? {
+    /// Decided here, at cap time, from the full sample. A shell
+    /// (`Policy.shells`) or a terminal helper (`iTermServer*`,
+    /// `orca-terminal-host`) between the terminal and the job is enough — the
+    /// group can be `.cli`, `.app`, or `.daemon`. Grouping only records
+    /// `jobControlShell` when the session root's parent is a shell, so an
+    /// `iTermServer` or an IDE (`Cursor`, `Visual Studio Code`, `Orca Agents`)
+    /// that folds the shell into the app group used to be hard-capped.
+    ///
+    /// The shell waits on its foreground job with `WUNTRACED`, so the first
+    /// SIGSTOP of a duty cycle makes it print "suspended", take the terminal
+    /// back and leave the job in the background — where a TUI then stops itself
+    /// on `SIGTTOU`/`SIGTTIN` and stays stopped until you type `fg`. Slow Down
+    /// (`PRIO_DARWIN_BG`) has no job-control side effects.
+    ///
+    /// `byPID` empty keeps the pre-1.2.11 fast path (`jobControlShell` only) so
+    /// callers that have not sampled yet still refuse the Terminal → login →
+    /// zsh case. Pass the live sample whenever you have it.
+    static func capGroupRefusal(_ g: ProcGroup, byPID: [pid_t: ProcSample] = [:]) -> String? {
+        if !byPID.isEmpty {
+            for p in g.procs {
+                if isNeverHardCap(p.name) || isNeverHardCap(p.path) { continue }
+                if let holder = sessionHolderAncestor(of: p, byPID: byPID) {
+                    return slowDownMessage(strippedBase(holder.path))
+                }
+            }
+        }
         if g.kind == .cli, let shell = g.jobControlShell {
-            return "it's a job of \(shell) in your terminal — a hard cap would make \(shell) "
-                + "suspend it. Use Slow Down instead"
+            return slowDownMessage(shell)
         }
         return nil
+    }
+
+    /// True when QuickFast or auto-tame must leave this process alone.
+    ///
+    /// Always: the terminal binary, a terminal helper, and the interactive
+    /// shell. Those are the session, and `PRIO_DARWIN_BG` on them makes typing
+    /// lag. A job under a shell is skipped only while that session is the one
+    /// in front — a background `claude` in a terminal you are not using is
+    /// still what QuickFast is for. Hard caps are a separate, stricter rule.
+    static func skipsAutomaticThrottle(_ p: ProcSample, model: Model) -> Bool {
+        if isInteractiveSessionBinary(p) { return true }
+        if model.isFront(p.groupKey) { return true }
+        if let holder = sessionHolderAncestor(of: p, byPID: model.byPID) {
+            if model.isFront(holder.groupKey) { return true }
+        }
+        return false
     }
 
     /// Why this process may not be *capped*, or nil if it may.
@@ -107,12 +210,19 @@ enum Policy {
     /// suspended, so re-checking eligibility on the next sample would read our own
     /// SIGSTOP as "someone else suspended it" and drop the process from its own
     /// cap — which silently deletes every cap a second or two after it is set.
+    ///
+    /// `byPID`, when supplied, refuses any descendant of a session holder even
+    /// if the group-level check was not asked. Per-process targets cannot slip
+    /// past a group miss.
     static func capIneligibleReason(_ p: ProcSample, myUID: uid_t, selfPID: pid_t,
-                                    alreadyCapped: Bool = false) -> String? {
+                                    alreadyCapped: Bool = false,
+                                    byPID: [pid_t: ProcSample] = [:]) -> String? {
         if let why = ineligibleReason(p, manual: false, myUID: myUID, selfPID: selfPID) { return why }
-        let base = (p.path as NSString).lastPathComponent
-        if neverCap.contains(p.name) || neverCap.contains(base) {
+        if isNeverHardCap(p.name) || isNeverHardCap(p.path) {
             return "suspending it would freeze the session you'd undo it from"
+        }
+        if let holder = sessionHolderAncestor(of: p, byPID: byPID) {
+            return slowDownMessage(strippedBase(holder.path))
         }
         if !alreadyCapped && p.isStopped { return "already suspended by something else" }
         return nil

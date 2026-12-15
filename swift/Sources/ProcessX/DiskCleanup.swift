@@ -236,11 +236,17 @@ enum DiskCleanupEngine {
         let components = Array(pathComps.dropFirst(homeComps.count))
         guard !components.isEmpty else { return false }
 
-        // Never delete ~/Library or critical Library subtrees as a whole
+        // Never delete ~/Library or critical Library subtrees as a whole.
+        // CloudStorage, Mobile Documents, Messages, Safari, and Accounts are
+        // the user's synced files and credentials — the whole subtree, not
+        // just the directory itself. Caches / Application Support / Developer
+        // stay denied only as the directory (their children are the cleanup
+        // catalog) .
         if components.count == 1 && components[0].lowercased() == "library" { return false }
         if components.count >= 2 && components[0].lowercased() == "library" {
             let sub = components[1].lowercased()
-            if sub == "mail" || sub == "containers" || sub == "group containers" {
+            if ["mail", "containers", "group containers",
+                "cloudstorage", "mobile documents", "messages", "safari", "accounts"].contains(sub) {
                 return false
             }
             if components.count == 2 && (sub == "caches" || sub == "application support" || sub == "developer") {
@@ -574,17 +580,49 @@ enum DiskCleanupEngine {
         return (bytes, files)
     }
 
+    /// `O_NOFOLLOW_ANY` from `<fcntl.h>` (macOS 11+). `O_NOFOLLOW` refuses only
+    /// the last component, so `~/Library/Caches` → somewhere else still opens
+    /// and the walk deletes the target. Any intermediate symlink fails closed.
+    ///
+    /// Applied to the path *relative to home*, not to the absolute path. `/var`
+    /// and `/tmp` are symlinks to `/private/…`; flagging those would refuse
+    /// every temp-home test and any home reached through a system prefix link.
+    /// The home directory itself is opened normally, then `openat` walks only
+    /// `Library/Caches/…` with `O_NOFOLLOW_ANY`.
+    private static let oNoFollowAny: Int32 = 0x20000000
+
+    /// Directory fd for a cleanup root. -1 when any component under `home` is a
+    /// symlink or the path is not lexically inside `home`.
+    private static func openCleanupRoot(dirPath: String, home: String) -> Int32 {
+        let homePath = (home as NSString).standardizingPath
+        let full = (dirPath as NSString).standardizingPath
+        let prefix = homePath.hasSuffix("/") ? homePath : homePath + "/"
+        guard full.hasPrefix(prefix) else { return -1 }
+        let relative = String(full.dropFirst(prefix.count))
+        let parts = relative.split(separator: "/").map(String.init)
+        guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return -1 }
+        let homeFD = Darwin.open(homePath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard homeFD >= 0 else { return -1 }
+        defer { Darwin.close(homeFD) }
+        // `O_NOFOLLOW | O_NOFOLLOW_ANY` is EINVAL. `O_NOFOLLOW_ANY` already
+        // refuses every component, including the last.
+        return relative.withCString {
+            openat(homeFD, $0, O_RDONLY | O_DIRECTORY | oNoFollowAny | O_CLOEXEC)
+        }
+    }
+
     /// Delete the children of `dirPath` using only the directory fd from
-    /// `open(..., O_DIRECTORY | O_NOFOLLOW)`. Listing goes through `fdopendir`
-    /// on a dup of that fd. Descendants are opened with `openat(..., O_NOFOLLOW)`
-    /// and removed with `unlinkat`. A symlink swapped onto `dirPath` after the
-    /// open cannot retarget the walk, symlinks are not followed, and a child
-    /// whose `st_dev` differs from the cache root is left in place.
+    /// `openat(home, relative, O_DIRECTORY | O_NOFOLLOW | O_NOFOLLOW_ANY)`.
+    /// Listing goes through `fdopendir` on a dup of that fd. Descendants are
+    /// opened with `openat(..., O_NOFOLLOW)` and removed with `unlinkat`. A
+    /// symlink swapped onto `dirPath` after the open cannot retarget the walk,
+    /// symlinks are not followed, and a child whose `st_dev` differs from the
+    /// cache root is left in place.
     static func removeContentsSafely(atPath dirPath: String, home: String) -> (bytes: UInt64, files: Int, errors: [String]) {
         guard !isSymlink(dirPath), isPathAllowed(dirPath, home: home) else {
             return (0, 0, ["Blocked unsafe path: \(dirPath)"])
         }
-        let dirFD = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let dirFD = openCleanupRoot(dirPath: dirPath, home: home)
         guard dirFD >= 0 else {
             return (0, 0, ["Blocked symlink or non-directory: \(dirPath)"])
         }

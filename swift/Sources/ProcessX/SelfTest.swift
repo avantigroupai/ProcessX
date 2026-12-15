@@ -1367,6 +1367,11 @@ enum SelfTest {
             "\(fakeHome)/Pictures/photo.jpg",
             "\(fakeHome)/Library/Mail/V10",
             "\(fakeHome)/Library/Containers/com.apple.Safari",
+            "\(fakeHome)/Library/CloudStorage/Dropbox",
+            "\(fakeHome)/Library/Mobile Documents/com~apple~CloudDocs",
+            "\(fakeHome)/Library/Messages/chat.db",
+            "\(fakeHome)/Library/Safari/History.db",
+            "\(fakeHome)/Library/Accounts/Accounts4.sqlite",
             "\(fakeHome)/Library/Keychains/login.keychain-db",
             "\(fakeHome)/Projects/ProcessX/node_modules",
             "\(fakeHome)/.cache/.env",
@@ -1488,6 +1493,20 @@ enum SelfTest {
         let h1Blocked = DiskCleanupEngine.removeContentsSafely(atPath: h1LinkRoot.path, home: h1Home.path)
         check("H1 O_NOFOLLOW refuses a cache root that is already a symlink",
               h1Blocked.files == 0 && FileManager.default.fileExists(atPath: h1Secret.path))
+
+        let midHome = h1.appendingPathComponent("midhome", isDirectory: true)
+        let midReal = midHome.appendingPathComponent("Library/Caches.real/pnpm", isDirectory: true)
+        let midKeep = midReal.appendingPathComponent("keep.txt")
+        try? FileManager.default.createDirectory(at: midReal, withIntermediateDirectories: true)
+        try? Data("keep".utf8).write(to: midKeep)
+        let midLink = midHome.appendingPathComponent("Library/Caches")
+        try? FileManager.default.createSymbolicLink(
+            at: midLink, withDestinationURL: midHome.appendingPathComponent("Library/Caches.real"))
+        let midRoot = midLink.appendingPathComponent("pnpm")
+        let midRemoved = DiskCleanupEngine.removeContentsSafely(atPath: midRoot.path, home: midHome.path)
+        check("O_NOFOLLOW_ANY refuses a cleanup root reached through an intermediate symlink",
+              midRemoved.files == 0 && FileManager.default.fileExists(atPath: midKeep.path),
+              "files=\(midRemoved.files) errors=\(midRemoved.errors)")
         try? FileManager.default.removeItem(at: h1)
 
         if let work = DiskCleanupEngine.makePrivateWorkDirectory() {
@@ -1539,6 +1558,22 @@ enum SelfTest {
         check("audit.log rejects a symlink", !Audit.appendNoFollow("pwned\n"))
         let secretBody = (try? String(contentsOf: l1Secret, encoding: .utf8)) ?? ""
         check("audit.log symlink was not followed", secretBody == "SECRET", secretBody)
+        try? FileManager.default.removeItem(at: l1Log)
+        let fifoOK = l1Log.path.withCString { mkfifo($0, 0o600) } == 0
+        let fifoStart = Date()
+        let fifoRejected = !Audit.appendNoFollow("fifo\n")
+        let fifoElapsed = Date().timeIntervalSince(fifoStart)
+        check("audit.log FIFO without a reader returns instead of blocking",
+              fifoOK && fifoRejected && fifoElapsed < 2,
+              "mkfifo=\(fifoOK) rejected=\(fifoRejected) in \(String(format: "%.2f", fifoElapsed))s")
+        let fifoRead = Darwin.open(l1Log.path, O_RDONLY | O_NONBLOCK)
+        let fifoStart2 = Date()
+        let fifoRejected2 = !Audit.appendNoFollow("fifo\n")
+        let fifoElapsed2 = Date().timeIntervalSince(fifoStart2)
+        check("audit.log FIFO with a reader is rejected because it is not a regular file",
+              fifoRead >= 0 && fifoRejected2 && fifoElapsed2 < 2,
+              "fd=\(fifoRead) in \(String(format: "%.2f", fifoElapsed2))s")
+        if fifoRead >= 0 { Darwin.close(fifoRead) }
         Audit.logURL = savedLog
         try? FileManager.default.removeItem(at: l1)
 
