@@ -39,6 +39,9 @@ struct ProcessXApp: App {
                             parentStartSec: startSec, parentStartUsec: startUsec)
         }
         if args.contains("--selftest") { MainActor.assumeIsolated { SelfTest.run() } }
+        // The self-CPU policy gate: fresh child processes, real load, real budgets.
+        if args.contains("--selfcost-child") { MainActor.assumeIsolated { SelfCost.runChild(args) } }
+        if args.contains("--selfcost") { MainActor.assumeIsolated { SelfCost.runParent(args) } }
         // Headless cost breakdown of a sampling tick — no window, no view layer,
         // so it measures the sampler and nothing else.
         if let i = args.firstIndex(of: "--bench") {

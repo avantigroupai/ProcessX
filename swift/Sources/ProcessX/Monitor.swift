@@ -269,7 +269,7 @@ final class Monitor: ObservableObject {
     /// the bundled app stands up the bridge.
     private static var skipsNotificationBridge: Bool {
         let flags: Set<String> = ["--selftest", "--bench", "--bench-view", "--bench-live",
-                                   "--render", "--cap-guardian"]
+                                   "--render", "--cap-guardian", "--selfcost", "--selfcost-child"]
         if !flags.isDisjoint(with: Set(CommandLine.arguments)) { return true }
         return Bundle.main.bundleIdentifier == nil
     }
