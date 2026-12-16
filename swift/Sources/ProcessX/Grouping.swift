@@ -110,8 +110,20 @@ enum Grouping {
         return name.isEmpty ? nil : String(name)
     }
 
+    /// `NSString.lastPathComponent`, natively. The bridged result is a foreign
+    /// string, and every later hash of it (group keys, the policy sets) pays
+    /// for a UTF-16 → NFC walk; a native one hashes its UTF-8 bytes directly.
+    static func lastPathComponent(_ p: String) -> String {
+        var s = Substring(p)
+        while s.utf8.count > 1, s.hasSuffix("/") { s.removeLast() }
+        if let slash = s.lastIndex(of: "/"), s.index(after: slash) < s.endIndex {
+            return String(s[s.index(after: slash)...])
+        }
+        return String(s)
+    }
+
     static func baseName(_ p: String) -> String {
-        var b = (p as NSString).lastPathComponent
+        var b = lastPathComponent(p)
         if b.hasPrefix("-") { b.removeFirst() }                    // "-zsh" -> "zsh"
         return b
     }
@@ -123,25 +135,33 @@ enum Grouping {
         var byPID: [pid_t: ProcSample] = [:]
         for p in procs { byPID[p.pid] = p }
 
-        var groups: [String: ProcGroup] = [:]
-        var order: [String] = []
-        var appNameCache: [String: String?] = [:]
+        // Groups live in an array in first-seen order, found through one keyed
+        // lookup per process (was six String-keyed lookups through `groups[key]!`).
+        var groupList: [ProcGroup] = []
+        var groupIndex: [String: Int] = [:]
+        // Keyed by pid, not path: a pid hashes in a few instructions, a path in
+        // a hundred, and every ancestor of every process is asked about.
+        var appNameCache: [pid_t: String?] = [:]
 
         func assign(_ p: ProcSample, key: String, name: String, kind: GroupKind, parentKey: String?,
                     jobControlShell: String? = nil) {
-            if groups[key] == nil {
-                groups[key] = ProcGroup(key: key, name: name, kind: kind, parentKey: parentKey,
-                                        isCritical: Policy.critical.contains(name),
-                                        jobControlShell: jobControlShell)
-                order.append(key)
+            let gi: Int
+            if let found = groupIndex[key] {
+                gi = found
+            } else {
+                gi = groupList.count
+                groupIndex[key] = gi
+                groupList.append(ProcGroup(key: key, name: name, kind: kind, parentKey: parentKey,
+                                           isCritical: Policy.critical.contains(name),
+                                           jobControlShell: jobControlShell))
             }
-            groups[key]!.cpu += p.cpuPct
-            groups[key]!.mem += p.rss
-            groups[key]!.gpu += p.gpuPct
-            if p.uid == myUID { groups[key]!.isSystem = false }
+            groupList[gi].cpu += p.cpuPct
+            groupList[gi].mem += p.rss
+            groupList[gi].gpu += p.gpuPct
+            if p.uid == myUID { groupList[gi].isSystem = false }
             var pp = p
             pp.groupKey = key
-            groups[key]!.procs.append(pp)
+            groupList[gi].procs.append(pp)
             byPID[p.pid]!.groupKey = key
         }
 
@@ -163,10 +183,10 @@ enum Grouping {
             var appIdx: Int?
             var appAtIdx: String?
             for i in stride(from: chain.count - 1, through: 0, by: -1) {
-                let path = chain[i].path
+                let pid = chain[i].pid
                 let name: String?
-                if let cached = appNameCache[path] { name = cached }
-                else { name = appName(of: path); appNameCache[path] = name }
+                if let cached = appNameCache[pid] { name = cached }
+                else { name = appName(of: chain[i].path); appNameCache[pid] = name }
                 if let name {
                     appIdx = i
                     appAtIdx = name
@@ -204,7 +224,7 @@ enum Grouping {
         if let fp = frontPID, let fproc = byPID[fp] { frontKey = fproc.groupKey }
 
         var model = Model(byPID: byPID, frontKey: frontKey)
-        model.groups = order.compactMap { groups[$0] }
+        model.groups = groupList
         if let front = frontKey {
             model.frontKeys = [front]
             for g in model.groups where g.parentKey == front { model.frontKeys.insert(g.key) }

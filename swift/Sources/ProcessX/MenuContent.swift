@@ -22,6 +22,10 @@ func fmtBytes(_ b: UInt64) -> String {
 
 struct MenuContent: View {
     @ObservedObject var monitor: Monitor
+    /// Build every row up front. Offscreen renders (PreviewRender, the
+    /// self-cost raster bound) need it: a lazy stack materialises nothing
+    /// without a window. The live popover leaves it off.
+    var eager = false
     @State private var showDiskSwapDetails = false
 
     var body: some View {
@@ -213,15 +217,23 @@ struct MenuContent: View {
         .padding(.horizontal, ms(12)).padding(.vertical, ms(7))
     }
 
+    @ViewBuilder private var rows: some View {
+        ForEach(monitor.visibleGroups.prefix(20)) { g in
+            GroupRow(group: g, monitor: monitor)
+            Divider().opacity(0.4)
+        }
+    }
+
     private var list: some View {
         ScrollView {
-            // Plain VStack: the list is capped at 50 rows, so laziness buys nothing
-            // and a lazy container won't materialise when rendered offscreen.
-            VStack(spacing: 0) {
-                ForEach(monitor.visibleGroups.prefix(50)) { g in
-                    GroupRow(group: g, monitor: monitor)
-                    Divider().opacity(0.4)
-                }
+            // The 210-pt popover shows ~8 rows. Live, a lazy stack builds and lays
+            // out only those (measured: building and diffing all of them was most
+            // of what an open popover cost). Capped at 20 rows; the main window
+            // keeps the full list. Offscreen renders ask for `eager`.
+            if eager {
+                VStack(spacing: 0) { rows }
+            } else {
+                LazyVStack(spacing: 0) { rows }
             }
         }
         .frame(height: ms(210))

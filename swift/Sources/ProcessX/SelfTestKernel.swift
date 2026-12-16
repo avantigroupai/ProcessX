@@ -483,6 +483,90 @@ extension SelfTest {
             check("stoppedByUs recovery", false, "\(error)")
         }
 
+        // ---------------------------------------------------------------- 1.2.12
+        print("\n[cap identity] kqueue exit/exec watch and hot-set duty cycling (1.2.12)")
+        do {
+            CapPersistence.url = workDir.appendingPathComponent("caps-kq.json")
+            let capper = Capper()
+            func waitEmpty(_ seconds: Double) -> Bool {
+                let end = Date().addingTimeInterval(seconds)
+                while Date() < end {
+                    if capper.snapshot().isEmpty { return true }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                return capper.snapshot().isEmpty
+            }
+
+            // Exit: a capped target killed mid-cap is dropped via NOTE_EXIT.
+            let doomed = burner()
+            try doomed.run()
+            Thread.sleep(forTimeInterval: 0.3)
+            capper.set(key: "kq-exit", name: "yes", percent: 5, targets: [target(doomed)])
+            check("exit: the cap engages", everStopped(doomed.processIdentifier, over: 1.5))
+            _ = kill(doomed.processIdentifier, SIGKILL)
+            doomed.waitUntilExit()
+            check("a capped target that exits is dropped and the cap ends (NOTE_EXIT)", waitEmpty(1.5))
+            check("the exited pid left the emergency table", CapEmergency.snapshot().isEmpty,
+                  "\(CapEmergency.snapshot())")
+
+            // Exec: same pid, new image — no longer the process that was capped.
+            let execer = Process()
+            execer.executableURL = URL(fileURLWithPath: "/bin/sh")
+            execer.arguments = ["-c", "/bin/sleep 0.7; exec /bin/sleep 5"]
+            try execer.run()
+            Thread.sleep(forTimeInterval: 0.15)
+            let epid = execer.processIdentifier
+            capper.set(key: "kq-exec", name: "sh", percent: 5, targets: [target(execer)])
+            Thread.sleep(forTimeInterval: 0.2)
+            check("exec: the target is admitted", capper.snapshot().first?.targets.map(\.pid) == [epid])
+            check("a target that execs a new image is dropped (NOTE_EXEC) and left running",
+                  waitEmpty(2.0) && !stopped(epid))
+            execer.terminate()
+
+            // Admission refuses a pid whose start time doesn't match (a reused pid).
+            let live = sleeper("5")
+            try live.run()
+            Thread.sleep(forTimeInterval: 0.1)
+            let t0 = target(live)
+            let stale = CapTarget(pid: t0.pid, path: t0.path,
+                                  startedAtSec: t0.startedAtSec &- 1, startedAtUsec: t0.startedAtUsec)
+            capper.set(key: "kq-reuse", name: "sleep", percent: 5, targets: [stale])
+            check("a pid with the wrong start time is never admitted", waitEmpty(1.0) && !stopped(live.processIdentifier))
+            live.terminate()
+
+            // Hot set: one busy pid and six idle ones — only the busy one is stopped.
+            let busy = burner()
+            try busy.run()
+            let idlers = (0..<6).map { _ in sleeper("30") }
+            for p in idlers { try p.run() }
+            Thread.sleep(forTimeInterval: 0.3)
+            // 1 %: the busy pid exceeds it even on a machine so loaded that `yes`
+            // only gets a few percent, so the test is about selection, not load.
+            capper.set(key: "kq-hot", name: "mix", percent: 1,
+                       targets: [target(busy)] + idlers.map { target($0) })
+            var busyStopped = false, idleStopped = false
+            let end = Date().addingTimeInterval(2.5)
+            while Date() < end {
+                if stopped(busy.processIdentifier) { busyStopped = true }
+                if idlers.contains(where: { stopped($0.processIdentifier) }) { idleStopped = true }
+                Thread.sleep(forTimeInterval: 0.004)
+            }
+            let rec = CapPersistence.read().first { $0.key == "kq-hot" }
+            check("hot set: the busy pid is duty-cycled", busyStopped)
+            check("hot set: idle pids in the group are never stopped", !idleStopped)
+            check("hot set: persisted stoppedByUs is the busy pid only",
+                  rec?.stoppedByUs == [busy.processIdentifier], "\(rec?.stoppedByUs ?? [])")
+            capper.clearAllSync()
+            Thread.sleep(forTimeInterval: 0.1)
+            check("hot set: nothing left stopped after uncap",
+                  !stopped(busy.processIdentifier) && !idlers.contains { stopped($0.processIdentifier) })
+            busy.terminate()
+            for p in idlers { p.terminate() }
+            CapPersistence.url = savedCapsURL
+        } catch {
+            check("cap identity", false, "\(error)")
+        }
+
         // ------------------------------------------------------------------ P2-9
         print("\n[record before stop] no SIGSTOP without a recovery record on disk (P2-9)")
         do {

@@ -56,8 +56,25 @@ enum Policy {
         if p.pid == selfPID || p.pid == 0 { return "is ProcessX itself" }
         if p.uid != myUID { return "owned by another user (needs admin)" }
         if critical.contains(p.name) { return "protected system process" }
-        if !manual && matches(mediaSafe, p.path) { return "media/call app (skipped automatically)" }
+        if !manual && isMediaSafe(p.path) { return "media/call app (skipped automatically)" }
         return nil
+    }
+
+    /// `matches(mediaSafe, path)` memoised by path. The views ask for every
+    /// visible row on every render; the path set is small and stable, so the
+    /// regex runs once per distinct path. Bounded: cleared wholesale past 4096.
+    private static let mediaMemoLock = NSLock()
+    nonisolated(unsafe) private static var mediaMemo: [String: Bool] = [:]
+    static func isMediaSafe(_ path: String) -> Bool {
+        mediaMemoLock.lock()
+        if let hit = mediaMemo[path] { mediaMemoLock.unlock(); return hit }
+        mediaMemoLock.unlock()
+        let v = matches(mediaSafe, path)
+        mediaMemoLock.lock()
+        if mediaMemo.count >= 4096 { mediaMemo.removeAll(keepingCapacity: true) }
+        mediaMemo[path] = v
+        mediaMemoLock.unlock()
+        return v
     }
 
     /// Why this process may not be *quit*, or nil if it may.

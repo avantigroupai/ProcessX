@@ -64,6 +64,43 @@ final class Sampler {
     /// per tick allocating, 1.7 ms reusing.
     private var pathBuf = [CChar](repeating: 0, count: pathMax)
 
+    /// A process's executable path, remembered across samples.
+    ///
+    /// `proc_pidpath` is a vnode-to-path lookup, and asking it for every pid on
+    /// every sample re-derived ~1,200 answers that had not changed: measured
+    /// 3.1 ms and 1,230 syscalls per sample, the largest part of `sample()`.
+    /// A path is fixed by `exec`, so it is reused for as long as the identity
+    /// `TASKALLINFO` already returns for free — pid, kernel start time and the
+    /// 16-byte `p_comm` — is unchanged:
+    ///
+    ///  * a recycled pid has a different start time → miss;
+    ///  * `exec` keeps pid and start time but rewrites `p_comm` → miss;
+    ///  * an `exec` into a different binary with the *same* 16-byte comm is
+    ///    the one case the key cannot see, so entries are also re-read on a
+    ///    rotation: 1/8 of pids per sample, so each at least every 8 samples.
+    ///
+    /// This is display, grouping and eligibility data. Every action — throttle,
+    /// cap, quit — re-reads the live path through `isSameProcess` immediately
+    /// before it touches a process, so a stale entry can only make an action
+    /// refuse, never land on the wrong process.
+    private struct PathEntry {
+        var sec: UInt64
+        var usec: UInt64
+        var comm0: UInt64
+        var comm1: UInt64
+        var path: String      // comm when the kernel would not say
+        var name: String
+        var seen: UInt32
+    }
+    private var pathCache: [pid_t: PathEntry] = [:]
+    private var sampleCount: UInt32 = 0
+    static let pathRevalidateSlots: UInt32 = 8
+
+    /// How many times `proc_pidpath` was actually called. The cache is only
+    /// worth having if this stays near the number of new processes, so the
+    /// self-test watches it.
+    private(set) var pathReads = 0
+
     /// Sample every process. CPU% is a true interval measurement: the delta of
     /// (user+system) task time over elapsed wall time. `ps` reports a decaying
     /// average instead, which lags real load — this doesn't.
@@ -85,6 +122,9 @@ final class Sampler {
         var nextCPUTime: [pid_t: UInt64] = [:]
         nextCPUTime.reserveCapacity(n)
 
+        sampleCount &+= 1
+        let tick = sampleCount
+
         for i in 0..<n {
             let pid = pids[i]
             guard pid > 0 else { continue }
@@ -105,30 +145,57 @@ final class Sampler {
                 pct = ns / 1_000_000_000.0 / elapsed * 100.0
             }
 
-            let comm = withUnsafeBytes(of: info.pbsd.pbi_comm) { raw in
-                Self.commString(from: raw)
+            let sec = UInt64(info.pbsd.pbi_start_tvsec)
+            let usec = UInt64(info.pbsd.pbi_start_tvusec)
+            let (comm0, comm1) = withUnsafeBytes(of: info.pbsd.pbi_comm) { raw in
+                (raw.loadUnaligned(fromByteOffset: 0, as: UInt64.self),
+                 raw.loadUnaligned(fromByteOffset: 8, as: UInt64.self))
             }
-            let path = path(of: pid)
+            let rotate = UInt32(truncatingIfNeeded: pid) % Self.pathRevalidateSlots
+                == tick % Self.pathRevalidateSlots
+            let path: String
+            let name: String
+            if !rotate, var hit = pathCache[pid], hit.sec == sec, hit.usec == usec,
+               hit.comm0 == comm0, hit.comm1 == comm1 {
+                path = hit.path
+                name = hit.name
+                hit.seen = tick
+                pathCache[pid] = hit
+            } else {
+                let comm = withUnsafeBytes(of: info.pbsd.pbi_comm) { raw in
+                    Self.commString(from: raw)
+                }
+                let read = self.path(of: pid)
+                // pbi_comm truncates at 16 chars; the path's last component is
+                // the real name when we can read it.
+                path = read.isEmpty ? comm : read
+                name = read.isEmpty ? comm : Grouping.lastPathComponent(read)
+                pathCache[pid] = PathEntry(sec: sec, usec: usec, comm0: comm0, comm1: comm1,
+                                           path: path, name: name, seen: tick)
+            }
 
             out.append(ProcSample(
                 pid: pid,
                 ppid: pid_t(info.pbsd.pbi_ppid),
                 uid: info.pbsd.pbi_uid,
-                // pbi_comm truncates at 16 chars; the path's last component is the
-                // real name when we can read it.
-                name: path.isEmpty ? comm : (path as NSString).lastPathComponent,
-                path: path.isEmpty ? comm : path,
+                name: name,
+                path: path,
                 rss: info.ptinfo.pti_resident_size,
                 priority: info.ptinfo.pti_priority,
                 cpuPct: pct,
                 isStopped: info.pbsd.pbi_status == Self.stoppedStatus,
-                startedAt: UInt64(info.pbsd.pbi_start_tvsec),
-                startedAtUsec: UInt64(info.pbsd.pbi_start_tvusec)
+                startedAt: sec,
+                startedAtUsec: usec
             ))
         }
 
         prevCPUTime = nextCPUTime
         prevStamp = now
+        // Drop exited pids once they are a tenth of the cache, so a monitor
+        // that runs for weeks doesn't keep every pid it ever saw.
+        if pathCache.count > out.count + out.count / 10 + 64 {
+            pathCache = pathCache.filter { $0.value.seen == tick }
+        }
         return out
     }
 
@@ -143,6 +210,7 @@ final class Sampler {
         // On failure the buffer keeps the previous pid's bytes, so a short-circuit
         // here is load-bearing: reading it anyway would attribute one process's
         // executable to another.
+        pathReads += 1
         guard proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 else { return "" }
         return String(cString: pathBuf)
     }

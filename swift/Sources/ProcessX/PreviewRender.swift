@@ -60,7 +60,7 @@ enum PreviewRender {
                 }
             }.frame(width: width))
         } else {
-            inner = AnyView(MenuContent(monitor: monitor))
+            inner = AnyView(MenuContent(monitor: monitor, eager: true))
         }
 
         let view = AnyView(

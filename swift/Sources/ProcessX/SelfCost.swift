@@ -45,6 +45,8 @@ enum SelfCost {
         let unixConst: Double
         let machPerSec: Double
         let wakeupsPerSec: Double
+        /// false = measured and printed, never counted as a failure.
+        var gated = true
     }
 
     /// The policy ceiling. Nothing ProcessX does may exceed this.
@@ -54,9 +56,16 @@ enum SelfCost {
         Scenario(name: "idle", summary: "menu bar only — window hidden, popover closed, no caps",
                  hot: 0, idle: 0, capPercent: 0, cpuBudget: 0.5,
                  unixPerProc: 0.6, unixConst: 25, machPerSec: 60, wakeupsPerSec: 2.0),
-        Scenario(name: "popover", summary: "UI visible — one full MenuContent render per publish (upper bound)",
+        Scenario(name: "popover", summary: "the menu open — MenuContent hosted in a real on-screen window, as the popover is",
                  hot: 0, idle: 0, capPercent: 0, cpuBudget: policyCeiling,
                  unixPerProc: 0.6, unixConst: 60, machPerSec: 1_500, wakeupsPerSec: 4.0),
+        // Not something the app does: ImageRenderer re-lays-out and CPU-rasterises
+        // the whole popover on every publish, where the live popover diffs and
+        // composites on the GPU. Kept as a pessimistic bound on view cost; reported,
+        // never gated.
+        Scenario(name: "popover-raster", summary: "info only — full ImageRenderer CPU raster of MenuContent per publish (pessimistic bound)",
+                 hot: 0, idle: 0, capPercent: 0, cpuBudget: policyCeiling,
+                 unixPerProc: 0.6, unixConst: 60, machPerSec: 1_500, wakeupsPerSec: 4.0, gated: false),
         Scenario(name: "cap90", summary: "hard cap 25% on a 90-process group (6 spinning, 84 idle), UI hidden",
                  hot: 6, idle: 84, capPercent: 25, cpuBudget: 1.5,
                  unixPerProc: 0.6, unixConst: 700, machPerSec: 200, wakeupsPerSec: 14.0),
@@ -158,14 +167,17 @@ enum SelfCost {
             runs.append(r)
             // CPU % is the one noisy number. A miss is re-run up to twice and
             // judged on the median; the count gates are judged on the first run.
-            if r.error.isEmpty, r.cpuPct > s.cpuBudget, !reportOnly {
+            if r.error.isEmpty, r.cpuPct > s.cpuBudget, !reportOnly, s.gated {
                 print("  cpu \(fmt(r.cpuPct))% over \(fmt(s.cpuBudget))% — re-running for a median of three")
                 for _ in 0..<2 { runs.append(runChildProcess(exe: exe, scenario: s.name, seconds: seconds)) }
                 let sorted = runs.map(\.cpuPct).sorted()
                 r.cpuPct = sorted[sorted.count / 2]
             }
             results.append(r)
-            failures += report(s, r, runs: runs)
+            let missed = report(s, r, runs: runs)
+            if s.gated { failures += missed } else if !missed.isEmpty {
+                print("  (info-only scenario: \(missed.count) over-budget line(s) not counted)")
+            }
             print("")
         }
 
@@ -313,6 +325,22 @@ enum SelfCost {
         let m = Monitor()
         var keep: [Any] = []
         if s.name == "popover" {
+            // A real window, on screen, drawn by AppKit and composited by the
+            // window server — the same hosting the MenuBarExtra popover uses.
+            // MenuContent's onAppear marks the menu open, exactly as in the app.
+            NSApplication.shared.setActivationPolicy(.accessory)
+            let host = NSHostingView(rootView: MenuContent(monitor: m))
+            let size = host.fittingSize
+            let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let win = NSWindow(contentRect: NSRect(x: screen.maxX - size.width - 8, y: screen.maxY - size.height - 8,
+                                                   width: max(size.width, 300), height: max(size.height, 300)),
+                               styleMask: [.borderless], backing: .buffered, defer: false)
+            win.level = .popUpMenu
+            win.isReleasedWhenClosed = false
+            win.contentView = host
+            win.orderFrontRegardless()
+            keep.append(win)
+        } else if s.name == "popover-raster" {
             // The window flag, not the menu flag: MenuContent's own onAppear and
             // onDisappear drive `menuOpen`, and ImageRenderer may fire them.
             m.setWindowVisible(true)
@@ -322,7 +350,7 @@ enum SelfCost {
                 pending = true
                 DispatchQueue.main.async {
                     pending = false
-                    let r = ImageRenderer(content: MenuContent(monitor: m))
+                    let r = ImageRenderer(content: MenuContent(monitor: m, eager: true))
                     r.scale = 2
                     _ = r.nsImage
                 }

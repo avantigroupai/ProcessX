@@ -277,6 +277,21 @@ enum SelfTest {
         check("interval CPU computed", live.contains { $0.cpuPct > 0 },
               "busiest: \(busiest.map { "\($0.name) \(String(format: "%.1f", $0.cpuPct))%" } ?? "none")")
 
+        // 1.2.12 P0-2: exe paths are cached by (pid, start time, p_comm); a repeat
+        // sample re-reads only the 1-in-8 rotation slot plus pids it hasn't seen.
+        let readsBefore = sampler.pathReads
+        let again = sampler.sample()
+        let reread = sampler.pathReads - readsBefore
+        let newPids = Set(again.map(\.pid)).subtracting(live.map(\.pid)).count
+        check("exe paths cached across samples (P0-2)", reread <= again.count / 6 + newPids + 8,
+              "\(reread) proc_pidpath calls for \(again.count) processes (\(newPids) new)")
+        check("cached paths are still the real ones",
+              again.first { $0.pid == getpid() }?.path == executablePath(of: getpid()))
+        let pathCases = ["/usr/bin/yes", "/Applications/zoom.us.app/Contents/MacOS/zoom.us", "relative/name",
+                         "noslash", "/", "", "/trailing/", "/a//b", "//", "-zsh", "/x/Chrome Helper (Renderer)"]
+        let pathMismatch = pathCases.filter { Grouping.lastPathComponent($0) != ($0 as NSString).lastPathComponent }
+        check("native lastPathComponent matches NSString's", pathMismatch.isEmpty, "\(pathMismatch)")
+
         let fullComm = [UInt8](repeating: 0x41, count: 16)
         check("pbi_comm decode stays inside a 16-byte buffer with no NUL",
               Sampler.commString(from: fullComm) == String(repeating: "A", count: 16))
@@ -1067,6 +1082,25 @@ enum SelfTest {
             m.tick()
             check("a hidden tick redraws nothing", notified == 0, "\(notified) notifications")
 
+            // 1.2.12: what a hidden tick costs in kernel calls. The process walk
+            // is one PROC_PIDTASKALLINFO per pid plus a rotating 1/8 of path
+            // reads; no per-pid GPU walk, no redraw.
+            func ownCalls() -> (unix: Int, mach: Int) {
+                var t = proc_taskinfo()
+                _ = proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &t, Int32(MemoryLayout<proc_taskinfo>.size))
+                return (Int(t.pti_syscalls_unix), Int(t.pti_syscalls_mach))
+            }
+            let nproc = Int(proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)) / MemoryLayout<pid_t>.size
+            Thread.sleep(forTimeInterval: 0.6)
+            let k0 = ownCalls()
+            m.tick()
+            let k1 = ownCalls()
+            let unixCalls = k1.unix - k0.unix, machCalls = k1.mach - k0.mach
+            check("a hidden tick stays within ~1.3 syscalls per process",
+                  unixCalls <= nproc * 13 / 10 + 150, "\(unixCalls) unix for ~\(nproc) pids")
+            check("a hidden tick makes few Mach calls (no per-pid GPU walk)", machCalls <= 400,
+                  "\(machCalls) mach")
+
             // The whole point is that only the *drawing* stops. Everything the app
             // decides with has to stay current, or auto-tame and the caps would be
             // reasoning about a stale process table.
@@ -1252,6 +1286,24 @@ enum SelfTest {
               "\(SystemStats.formatSize(disk.availableBytes)) free, \(SystemStats.formatSize(disk.purgeableBytes)) purgeable")
         let gpu = SystemStats.gpuUtilization()
         check("GPU utilization via IOKit", gpu != nil, gpu.map { "\($0)%" } ?? "unavailable")
+        // 1.2.12 P0-1: per-pid GPU time comes from the accelerators' own user
+        // clients (a subtree walk with two property reads each), not the registry.
+        let gpuByPID = SystemStats.gpuTimeByPID()
+        check("per-pid GPU time from the accelerators' user clients (P0-1)",
+              gpuByPID.values.contains { $0 > 0 }, "\(gpuByPID.count) GPU client pids")
+        if let h0 = SystemStats.hostCPUTicks() {
+            Thread.sleep(forTimeInterval: 0.3)
+            let share = SystemStats.hostCPUTicks().flatMap { SystemStats.busyShare(from: h0, to: $0) }
+            check("host CPU from HOST_CPU_LOAD_INFO", share.map { (0...100).contains($0) } == true,
+                  share.map { String(format: "%.1f%% busy", $0) } ?? "no ticks")
+        } else {
+            check("host CPU from HOST_CPU_LOAD_INFO", false, "host_statistics failed")
+        }
+        let wrapA = SystemStats.HostCPUTicks(user: .max - 10, system: 5, idle: .max - 30, nice: 0)
+        let wrapB = SystemStats.HostCPUTicks(user: 10, system: 5, idle: 30, nice: 0)
+        let wrapShare = SystemStats.busyShare(from: wrapA, to: wrapB) ?? -1
+        check("host CPU deltas survive the 32-bit tick wrap", abs(wrapShare - 21.0 / 82.0 * 100) < 0.001,
+              String(format: "%.3f%%", wrapShare))
 
         print("\n[disk & swap telemetry] parsing, guards, purgeable delta, rates & diagnosis")
         let gb: UInt64 = 1_073_741_824

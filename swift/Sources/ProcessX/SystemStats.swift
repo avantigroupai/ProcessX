@@ -143,6 +143,10 @@ struct SwapDiskDiagnosis: Equatable {
 
 /// Memory, Disk, GPU and frontmost-app readings — all via system APIs.
 enum SystemStats {
+    /// `mach_host_self()` hands out a new send-right reference on every call;
+    /// asked every tick it is a slow port-reference leak. Fetch it once.
+    private static let hostPort = mach_host_self()
+
 
     static let coreCount = ProcessInfo.processInfo.activeProcessorCount
 
@@ -155,7 +159,7 @@ enum SystemStats {
         var count = UInt32(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
         let kr = withUnsafeMutablePointer(to: &vmStat) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, $0, &count)
             }
         }
         if kr == KERN_SUCCESS {
@@ -376,6 +380,10 @@ enum SystemStats {
     /// regex over its text. Device-wide, not per-process — see
     /// `gpuTimeByPID()` below for the per-process reading, which lives under a
     /// different registry class entirely.
+    ///
+    /// Reads the one property it needs. `IORegistryEntryCreateCFProperties`
+    /// copies and unserialises the accelerator's *entire* property table —
+    /// measured 2.68 ms per call against 0.063 ms for this single key.
     static func gpuUtilization() -> Int? {
         var iterator = io_iterator_t()
         guard IOServiceGetMatchingServices(kIOMainPortDefault,
@@ -386,10 +394,9 @@ enum SystemStats {
         var best: Int?
         while case let entry = IOIteratorNext(iterator), entry != 0 {
             defer { IOObjectRelease(entry) }
-            var props: Unmanaged<CFMutableDictionary>?
-            guard IORegistryEntryCreateCFProperties(entry, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-                  let dict = props?.takeRetainedValue() as? [String: Any],
-                  let stats = dict["PerformanceStatistics"] as? [String: Any],
+            guard let prop = IORegistryEntryCreateCFProperty(entry, "PerformanceStatistics" as CFString,
+                                                             kCFAllocatorDefault, 0)?.takeRetainedValue(),
+                  let stats = prop as? [String: Any],
                   let util = stats["Device Utilization %"] as? Int else { continue }
             best = max(best ?? 0, util)
         }
@@ -408,35 +415,46 @@ enum SystemStats {
     /// gap to get a rate, the same shape `ProcSample.cpuPct` already arrives
     /// in. A pid can own more than one client (Metal apps commonly do), so
     /// this sums every client's usage onto that pid.
+    ///
+    /// The user clients are not "matched" services, so
+    /// `IOServiceGetMatchingServices("AGXDeviceUserClient")` finds nothing
+    /// (confirmed by hand). Until 1.2.12 this therefore walked the *whole*
+    /// IOService plane recursively — ~2,000 registry entries, measured 11.9 ms
+    /// and 8,115 Mach traps per call, every tick, the single largest cost in
+    /// the sampling path. The clients hang off the accelerator, so this walks
+    /// only each `IOAccelerator`'s own subtree (recursively, in case a driver
+    /// nests them) and fetches the two properties it reads instead of the
+    /// whole table: measured 1.8 ms and ~390 Mach traps for the same 93
+    /// clients.
     static func gpuTimeByPID() -> [pid_t: UInt64] {
-        // NOT IOServiceGetMatchingServices: that only finds registry entries
-        // that went through the normal driver-matching process ("matched" in
-        // ioreg's own status line). An AGXDeviceUserClient is a per-connection
-        // IOUserClient created on demand by IOServiceOpen, not a matched
-        // driver — `ioreg -c AGXDeviceUserClient` finds them by walking the
-        // whole IOService-plane tree and testing each entry's class directly
-        // (IOObjectConformsTo), which is what this does too. Confirmed by
-        // hand: the matching-services form silently returns nothing here.
-        var iterator = io_iterator_t()
-        guard IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane,
-                                       IOOptionBits(kIORegistryIterateRecursively),
-                                       &iterator) == KERN_SUCCESS else { return [:] }
-        defer { IOObjectRelease(iterator) }
+        var accelerators = io_iterator_t()
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"),
+                                           &accelerators) == KERN_SUCCESS else { return [:] }
+        defer { IOObjectRelease(accelerators) }
 
         var out: [pid_t: UInt64] = [:]
-        while case let entry = IOIteratorNext(iterator), entry != 0 {
-            defer { IOObjectRelease(entry) }
-            guard IOObjectConformsTo(entry, "AGXDeviceUserClient") != 0 else { continue }
-            var props: Unmanaged<CFMutableDictionary>?
-            guard IORegistryEntryCreateCFProperties(entry, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-                  let dict = props?.takeRetainedValue() as? [String: Any],
-                  let creator = dict["IOUserClientCreator"] as? String,
-                  let pid = parseCreatorPID(creator) else { continue }
-            guard let usage = dict["AppUsage"] as? [[String: Any]] else { continue }
-            let total = usage.reduce(UInt64(0)) { sum, queue in
-                sum + ((queue["accumulatedGPUTime"] as? NSNumber)?.uint64Value ?? 0)
+        while case let acc = IOIteratorNext(accelerators), acc != 0 {
+            defer { IOObjectRelease(acc) }
+            var iterator = io_iterator_t()
+            guard IORegistryEntryCreateIterator(acc, kIOServicePlane,
+                                                IOOptionBits(kIORegistryIterateRecursively),
+                                                &iterator) == KERN_SUCCESS else { continue }
+            defer { IOObjectRelease(iterator) }
+            while case let entry = IOIteratorNext(iterator), entry != 0 {
+                defer { IOObjectRelease(entry) }
+                guard IOObjectConformsTo(entry, "AGXDeviceUserClient") != 0,
+                      let creator = IORegistryEntryCreateCFProperty(entry, "IOUserClientCreator" as CFString,
+                                                                    kCFAllocatorDefault, 0)?
+                          .takeRetainedValue() as? String,
+                      let pid = parseCreatorPID(creator),
+                      let usage = IORegistryEntryCreateCFProperty(entry, "AppUsage" as CFString,
+                                                                  kCFAllocatorDefault, 0)?
+                          .takeRetainedValue() as? [[String: Any]] else { continue }
+                let total = usage.reduce(UInt64(0)) { sum, queue in
+                    sum + ((queue["accumulatedGPUTime"] as? NSNumber)?.uint64Value ?? 0)
+                }
+                out[pid, default: 0] += total
             }
-            out[pid, default: 0] += total
         }
         return out
     }
@@ -448,6 +466,37 @@ enum SystemStats {
         let rest = creator.dropFirst(4)
         let digits = rest.prefix { $0.isNumber }
         return digits.isEmpty ? nil : pid_t(digits)
+    }
+
+
+    /// Machine-wide CPU time from `HOST_CPU_LOAD_INFO`: one Mach call, no
+    /// process walk — this is all the menu-bar percentage needs. Raw
+    /// cumulative ticks (user, system, idle, nice) summed over every core.
+    /// They are 32-bit and summed across cores, so they wrap after weeks of
+    /// uptime: only ever diff them with `busyShare`, which subtracts modulo
+    /// 2^32.
+    struct HostCPUTicks: Equatable { var user, system, idle, nice: UInt32 }
+
+    static func hostCPUTicks() -> HostCPUTicks? {
+        var load = host_cpu_load_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &load) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(hostPort, HOST_CPU_LOAD_INFO, $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return nil }
+        return HostCPUTicks(user: load.cpu_ticks.0, system: load.cpu_ticks.1,
+                            idle: load.cpu_ticks.2, nice: load.cpu_ticks.3)
+    }
+
+    /// Share of the whole machine busy between two readings, 0...100, or nil
+    /// when no ticks elapsed.
+    static func busyShare(from a: HostCPUTicks, to b: HostCPUTicks) -> Double? {
+        let busy = Double(b.user &- a.user) + Double(b.system &- a.system) + Double(b.nice &- a.nice)
+        let total = busy + Double(b.idle &- a.idle)
+        guard total > 0 else { return nil }
+        return min(100, max(0, busy / total * 100))
     }
 
     /// NSWorkspace instead of two `lsappinfo` subprocesses.

@@ -32,7 +32,12 @@ final class Monitor: ObservableObject {
     /// just a number that quietly stopped being true. If you need a view to
     /// react to one of these, publish a derived value next to `visibleGroups`
     /// rather than reaching in here.
-    private(set) var model = Model()
+    private(set) var model = Model() {
+        // Every refusal the rows ask for is a function of the model (its
+        // groups, its process table, which app is in front). Computed once
+        // per model rather than once per row per redraw.
+        didSet { refusalMemo.removeAll(keepingCapacity: true) }
+    }
     @Published private(set) var totalCPU: Double = 0      // % of the whole machine
     @Published private(set) var gpu: Int?
     @Published private(set) var memory = MemoryStats()
@@ -225,7 +230,7 @@ final class Monitor: ObservableObject {
     }
 
     /// Auto-tame: throttle a background process only after it has been hot for
-    /// `autoStreak` consecutive samples, so brief spikes are never punished.
+    /// `hotWindow` (three samples at 2 s), so brief spikes are never punished.
     @AppStorage("autoTame") var autoTame = false
     @AppStorage("cpuThreshold") var cpuThreshold: Double = 25
     /// Slow-hog alerts: when a background app group stays hot, ask instead of
@@ -246,14 +251,12 @@ final class Monitor: ObservableObject {
     private let selfPID = getpid()
     private var timer: Timer?
 
-    private let autoStreak = 3
     private let restoreCooldown: TimeInterval = 600
     private var hotStreak: [pid_t: Int] = [:]
     private var cooldownUntil: [pid_t: Date] = [:]
     /// Coalesce back-to-back action samples (throttle then UI refresh) into one tick.
     private var tickCoalescePending = false
 
-    private let alertStreak = 3
     private let alertCooldown: TimeInterval = 600
     private var alertHotStreak: [String: Int] = [:]
     private var alertCooldownUntil: [String: Date] = [:]
@@ -308,8 +311,8 @@ final class Monitor: ObservableObject {
         }
 
         tick()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
+        timer = Timer.scheduledTimer(withTimeInterval: Self.tickInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.timerFired() }
         }
     }
 
@@ -359,10 +362,23 @@ final class Monitor: ObservableObject {
 
     private func uiActiveChanged() {
         guard uiActive else { return }
+        // Per-process GPU is only read while someone can see it. Take the
+        // baseline now so the column has a real interval at the next tick
+        // instead of reading 0 for one more.
+        if lastGPUSampleAt == nil {
+            lastGPUTimeByPID = SystemStats.gpuTimeByPID()
+            lastGPUSampleAt = Date()
+        }
         publishForUI()
     }
 
     /// Everything the window reads and the rest of the app does not.
+    /// Free space doesn't move meaningfully in seconds, and the volume query
+    /// (`URL.resourceValues`, incl. capacity-for-important-usage) was the
+    /// largest single cost of a visible tick. Actions that free space call
+    /// `refreshDiskNow()`.
+    static let diskRefreshInterval: TimeInterval = 10
+
     private func publishForUI() {
         let now = Date()
         let memElapsed = lastMemorySampleAt.map { now.timeIntervalSince($0) } ?? 0
@@ -370,7 +386,7 @@ final class Monitor: ObservableObject {
         lastMemorySample = mem
         lastMemorySampleAt = now
 
-        if let cached = cachedDisk, let lastDisk = lastDiskSampleAt, now.timeIntervalSince(lastDisk) < 4.0 {
+        if let cached = cachedDisk, let lastDisk = lastDiskSampleAt, now.timeIntervalSince(lastDisk) < Self.diskRefreshInterval {
             disk = cached
         } else {
             let freshDisk = SystemStats.disk()
@@ -402,9 +418,105 @@ final class Monitor: ObservableObject {
 
     // MARK: - sampling
 
+    // MARK: - two-rate sampling
+
+    /// The timer's period, and so the menu-bar refresh rate.
+    static let tickInterval: TimeInterval = 2.0
+    /// How often the full per-process walk runs when nothing needs it sooner.
+    /// Only while no window or popover is on screen, no cap is held, and
+    /// Auto-tame is off; every other state samples every tick, as before.
+    static let hiddenFullInterval: TimeInterval = 4.0
+    /// How long a process or group must stay hot before Auto-tame acts or an
+    /// alert goes out — three 2 s samples, as it always was.
+    static let hotWindow: TimeInterval = 6.0
+
+    private var lastFullSampleAt: CFAbsoluteTime = 0
+    /// Wall-clock length of the interval the current sample measured.
+    private var lastSampleInterval: TimeInterval = tickInterval
+    private(set) var fullTicks = 0
+    private(set) var lightTicks = 0
+
+    /// Whether the next timer fire must walk the whole process table.
+    ///
+    /// The menu-bar number does not need it: it is the machine's busy share,
+    /// one `HOST_CPU_LOAD_INFO` call. What does need it is anything that acts
+    /// on individual processes — a held cap (its helpers come and go, and the
+    /// focus rescue must not lag), Auto-tame (its streak is a promise about
+    /// timing), and anything on screen.
+    var needsFullSample: Bool {
+        if uiActive || !caps.isEmpty || !asysCaps.isEmpty || autoTame { return true }
+        return CFAbsoluteTimeGetCurrent() - lastFullSampleAt >= Self.hiddenFullInterval - 0.25
+    }
+
+    private func timerFired() {
+        if needsFullSample { tick() } else { lightTick() }
+    }
+
+    /// The hidden, nothing-held tick between full samples: the menu-bar
+    /// percentage and the two histories, from two system calls.
+    private func lightTick() {
+        lightTicks += 1
+        let read = updateHostCPU()
+        lastGPU = SystemStats.gpuUtilization()
+        if read == .fresh { appendHistory() }
+        publishMenuBarTitle()
+    }
+
+    private var lastHostTicks: SystemStats.HostCPUTicks?
+    private var hostCPUBaseline = false
+
+    private enum HostRead { case unavailable, tooSoon, baseline, fresh }
+
+    /// Machine-wide busy share since the last reading. A reading less than
+    /// half a second after the previous one (an action-driven re-sample) is
+    /// too short to mean anything and leaves the last value in place.
+    @discardableResult
+    private func updateHostCPU() -> HostRead {
+        guard let now = SystemStats.hostCPUTicks() else { return .unavailable }
+        guard let prev = lastHostTicks else {
+            lastHostTicks = now
+            return .baseline
+        }
+        let elapsed = Double(now.user &- prev.user) + Double(now.system &- prev.system)
+            + Double(now.idle &- prev.idle) + Double(now.nice &- prev.nice)
+        // cpu_ticks run at 100 Hz per core.
+        guard elapsed >= Double(SystemStats.coreCount) * 50 else { return .tooSoon }
+        lastHostTicks = now
+        guard let share = SystemStats.busyShare(from: prev, to: now) else { return .tooSoon }
+        lastCPU = share
+        hostCPUBaseline = true
+        return .fresh
+    }
+
+    private func appendHistory() {
+        guard hostCPUBaseline else { return }
+        cpuHistory.append(lastCPU)
+        gpuHistory.append(Double(lastGPU ?? 0))
+        if cpuHistory.count > 60 { cpuHistory.removeFirst() }
+        if gpuHistory.count > 60 { gpuHistory.removeFirst() }
+    }
+
+    /// `@Published` fires on every assignment, equal or not, and the menu-bar
+    /// label re-renders for each one. Most ticks the integer is unchanged.
+    private func publishMenuBarTitle() {
+        let text = hostCPUBaseline ? "\(Int(lastCPU.rounded()))%" : "–"
+        if menuBar.text != text { menuBar.text = text }
+    }
+
+    /// Consecutive hot samples that add up to `hotWindow`, at the rate samples
+    /// are actually being taken: three at 2 s, two at 4 s.
+    private func requiredStreak() -> Int {
+        let interval = min(Self.hiddenFullInterval, max(Self.tickInterval, lastSampleInterval))
+        return max(2, Int((Self.hotWindow / interval).rounded(.up)))
+    }
+
     func tick() {
         var procs = sampler.sample()
         guard !procs.isEmpty else { return }   // a bad read must never look like "everything exited"
+        fullTicks += 1
+        let sampleStart = CFAbsoluteTimeGetCurrent()
+        if lastFullSampleAt > 0 { lastSampleInterval = sampleStart - lastFullSampleAt }
+        lastFullSampleAt = sampleStart
 
         // Splice in per-pid GPU usage before grouping — Grouping.build sums
         // gpuPct onto each ProcGroup the same way it sums cpuPct/rss.
@@ -413,20 +525,31 @@ final class Monitor: ObservableObject {
         // tick's counters minus last tick's, divided by the wall-clock gap
         // between them. The first tick after launch has no prior reading to
         // diff against, so every gpuPct is 0 until the second.
-        let gpuNow = SystemStats.gpuTimeByPID()
-        let sampledAt = Date()
-        if let lastAt = lastGPUSampleAt {
-            let elapsedNs = sampledAt.timeIntervalSince(lastAt) * 1_000_000_000
-            if elapsedNs > 0 {
-                for i in procs.indices {
-                    let pid = procs[i].pid
-                    guard let cur = gpuNow[pid], let prev = lastGPUTimeByPID[pid], cur >= prev else { continue }
-                    procs[i].gpuPct = min(100, max(0, Double(cur - prev) / elapsedNs * 100))
+        //
+        // Only while a window or the popover is on screen. Nothing but the
+        // view reads per-process GPU — alerts, Auto-tame and caps all act on
+        // CPU — and even the slimmed registry walk is the largest single cost
+        // left in a tick. Hidden, the baseline is dropped, so the first
+        // visible tick measures a fresh interval rather than a stale one.
+        if uiActive {
+            let gpuNow = SystemStats.gpuTimeByPID()
+            let sampledAt = Date()
+            if let lastAt = lastGPUSampleAt {
+                let elapsedNs = sampledAt.timeIntervalSince(lastAt) * 1_000_000_000
+                if elapsedNs > 0 {
+                    for i in procs.indices {
+                        let pid = procs[i].pid
+                        guard let cur = gpuNow[pid], let prev = lastGPUTimeByPID[pid], cur >= prev else { continue }
+                        procs[i].gpuPct = min(100, max(0, Double(cur - prev) / elapsedNs * 100))
+                    }
                 }
             }
+            lastGPUTimeByPID = gpuNow
+            lastGPUSampleAt = sampledAt
+        } else if lastGPUSampleAt != nil {
+            lastGPUTimeByPID = [:]
+            lastGPUSampleAt = nil
         }
-        lastGPUTimeByPID = gpuNow
-        lastGPUSampleAt = sampledAt
 
         var m = Grouping.build(procs: procs, frontPID: SystemStats.frontmostPID(), myUID: myUID)
         m.groups.sort { $0.cpu > $1.cpu }
@@ -449,18 +572,20 @@ final class Monitor: ObservableObject {
         reconcileCaps()
         rescueFrontThrottles()
 
-        lastCPU = min(100, procs.reduce(0) { $0 + $1.cpuPct } / Double(SystemStats.coreCount))
-        lastGPU = SystemStats.gpuUtilization()
-
-        if sampler.hasBaseline {
-            cpuHistory.append(lastCPU)
-            gpuHistory.append(Double(lastGPU ?? 0))
-            if cpuHistory.count > 60 { cpuHistory.removeFirst() }
-            if gpuHistory.count > 60 { gpuHistory.removeFirst() }
+        // The machine's busy share, the same figure a light tick reads, so the
+        // menu bar doesn't change meaning between the two kinds of tick. If the
+        // host counters are unavailable, fall back to the per-process sum.
+        var read = updateHostCPU()
+        if read == .unavailable, sampler.hasBaseline {
+            lastCPU = min(100, procs.reduce(0) { $0 + $1.cpuPct } / Double(SystemStats.coreCount))
+            hostCPUBaseline = true
+            read = .fresh
         }
+        lastGPU = SystemStats.gpuUtilization()
+        if read == .fresh { appendHistory() }
 
         // The glance always stays live, hidden window or not.
-        menuBar.text = sampler.hasBaseline ? "\(Int(lastCPU.rounded()))%" : "–"
+        publishMenuBarTitle()
 
         if autoTame { autoTameTick() }
         // Runs after autoTameTick: a group Auto-tame just grabbed already shows
@@ -612,9 +737,37 @@ final class Monitor: ObservableObject {
     }
     func isCapped(_ key: String) -> Bool { cap(forKey: key) != nil }
 
+    /// Refusals the view asks for, remembered for as long as the model they
+    /// were computed from. Every row asked on every redraw, and each answer
+    /// walks the group's processes — the media check and the session-holder
+    /// ancestor walk per process — so a 90-helper browser row cost a
+    /// millisecond per redraw to repeat the same answer.
+    ///
+    /// Display only. Every action (`setCap`, `capFromAlert`, `quitGroup`)
+    /// recomputes from scratch, so a memo can never let a cap or a quit
+    /// through that the live rules would refuse.
+    private struct RefusalMemo { var cap: String??; var quit: String?? }
+    private var refusalMemo: [String: RefusalMemo] = [:]
+
+    /// The memo is only trusted for the model's own copy of the group; a row
+    /// still holding an older `ProcGroup` gets a fresh answer.
+    private func isCurrent(_ g: ProcGroup) -> Bool {
+        model.group(for: g.key)?.procs.count == g.procs.count
+    }
+
     /// Why this group can't be capped, or nil if it can. Drives both the menu's
     /// disabled state and the refusal message, so they can't disagree.
+    /// Memoised per model — see `refusalMemo`.
     func capRefusal(_ g: ProcGroup) -> String? {
+        guard isCurrent(g) else { return computeCapRefusal(g) }
+        if let hit = refusalMemo[g.key]?.cap { return hit }
+        let answer = computeCapRefusal(g)
+        refusalMemo[g.key, default: RefusalMemo(cap: nil, quit: nil)].cap = .some(answer)
+        return answer
+    }
+
+    /// The live rule, never memoised. Actions call this.
+    func computeCapRefusal(_ g: ProcGroup) -> String? {
         if model.isFront(g.key) { return "it's the app you're using" }
         if g.isCritical || !g.actionable { return "it's a protected system process" }
         if let why = Policy.capGroupRefusal(g, byPID: model.byPID) { return why }
@@ -640,7 +793,7 @@ final class Monitor: ObservableObject {
     }
 
     func setCap(_ g: ProcGroup, percent: Double) {
-        if let why = capRefusal(g) {
+        if let why = computeCapRefusal(g) {
             lastMessage = "Can't cap \(g.name) — \(why)"
             return
         }
@@ -770,6 +923,15 @@ final class Monitor: ObservableObject {
     /// Why this group can't be quit, or nil if it can. Drives the menu's disabled
     /// state and the refusal message both, so the two can't disagree.
     func quitRefusal(_ g: ProcGroup) -> String? {
+        guard isCurrent(g) else { return computeQuitRefusal(g) }
+        if let hit = refusalMemo[g.key]?.quit { return hit }
+        let answer = computeQuitRefusal(g)
+        refusalMemo[g.key, default: RefusalMemo(cap: nil, quit: nil)].quit = .some(answer)
+        return answer
+    }
+
+    /// The live rule, never memoised. `quitGroup` calls this.
+    func computeQuitRefusal(_ g: ProcGroup) -> String? {
         if g.isCritical { return "it's a protected system process" }
         guard quitTargets(g).isEmpty else { return nil }
         let ancestors = selfAncestors
@@ -785,7 +947,7 @@ final class Monitor: ObservableObject {
     }
 
     func quitGroup(_ g: ProcGroup, mode: Quit.Mode) {
-        if let why = quitRefusal(g) {
+        if let why = computeQuitRefusal(g) {
             lastMessage = "Can't quit \(g.name) — \(why)"
             return
         }
@@ -954,7 +1116,7 @@ final class Monitor: ObservableObject {
             guard hot else { hotStreak[p.pid] = nil; continue }
             let streak = (hotStreak[p.pid] ?? 0) + 1
             hotStreak[p.pid] = streak
-            if streak >= autoStreak { toTame.append(p.pid) }
+            if streak >= requiredStreak() { toTame.append(p.pid) }
         }
 
         hotStreak = hotStreak.filter { seen.contains($0.key) }
@@ -982,7 +1144,7 @@ final class Monitor: ObservableObject {
 
     // MARK: - slow-process alerts
 
-    /// App groups worth interrupting the user about: hot for `alertStreak`
+    /// App groups worth interrupting the user about: hot for `hotWindow`
     /// consecutive samples, not the app in front, not system/critical, not
     /// already handled (by us or by Auto-tame), and not still cooling down from
     /// a previous alert. Grouped rather than per-process, because both actions
@@ -1007,7 +1169,7 @@ final class Monitor: ObservableObject {
             guard hot else { alertHotStreak[g.key] = nil; continue }
             let streak = (alertHotStreak[g.key] ?? 0) + 1
             alertHotStreak[g.key] = streak
-            if streak >= alertStreak { candidates.append(g) }
+            if streak >= requiredStreak() { candidates.append(g) }
         }
 
         alertHotStreak = alertHotStreak.filter { seen.contains($0.key) }
@@ -1044,7 +1206,7 @@ final class Monitor: ObservableObject {
     /// picked it, so this counts as the one-time explainer having been shown.
     func capFromAlert(key: String) {
         guard let g = model.group(for: key) else { return }
-        guard capRefusal(g) == nil else {
+        guard computeCapRefusal(g) == nil else {
             lastMessage = "Couldn't cap \(g.name) — it changed before you answered"
             return
         }

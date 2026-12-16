@@ -460,6 +460,23 @@ enum CapGuardian {
 
 // MARK: - the capper
 
+/// One pid's CPU meter: last cumulative ticks, when they were read, and the
+/// rate (% of one core) over the interval before that.
+struct PidMeter {
+    var ticks: UInt64
+    var at: CFAbsoluteTime
+    var rate: Double?
+}
+
+/// `p_stat` via `PROC_PIDT_SHORTBSDINFO` — the SSTOP check without the path
+/// and credential copy-out of the full BSD info.
+func processStatus(of pid: pid_t) -> UInt32? {
+    var info = proc_bsdshortinfo()
+    let n = proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdshortinfo>.size))
+    guard n == Int32(MemoryLayout<proc_bsdshortinfo>.size) else { return nil }
+    return info.pbsi_status
+}
+
 private final class LiveCap {
     let key: String
     let name: String
@@ -469,8 +486,28 @@ private final class LiveCap {
     /// that was never going to hit its cap is never stopped for it.
     var runFraction: Double = 1
     var running = true
-    var lastTicks: UInt64 = 0
+    /// Time of the last controller step; 0 = the next step only takes a baseline.
     var lastStamp: CFAbsoluteTime = 0
+    /// Per-pid CPU meter. Hot pids are read every period; the rest about once a
+    /// second, and the group's CPU is the sum of each pid's latest rate.
+    var meters: [pid_t: PidMeter] = [:]
+    /// The pids worth stopping (see `Capper.recomputeHot`); nil = not known
+    /// yet, so every target is treated as hot.
+    var hot: Set<pid_t>?
+    var lastFullRead: CFAbsoluteTime = 0
+    /// EVFILT_PROC kqueue: NOTE_EXIT / NOTE_EXEC for every watched target, so
+    /// identity is re-checked by the kernel instead of by polling paths.
+    var kq: Int32 = -1
+    /// Targets with a live exit/exec knote. Identity of these is guaranteed by
+    /// draining `kq` right before signalling.
+    var watched: [pid_t: (sec: UInt64, usec: UInt64)] = [:]
+    /// Reused receive buffer for `Capper.drain`.
+    var events: [kevent64_s] = Array(repeating: kevent64_s(), count: 16)
+    /// Targets we could not watch (kqueue unavailable): verified the old way,
+    /// with `isSameProcess`, before every signal.
+    var unwatched: Set<pid_t> = []
+    /// The continuation the cap's one timer runs next.
+    var pending: (() -> Void)?
     var achieved: Double = 0
     var paused = false
     let at: Date
@@ -488,13 +525,27 @@ private final class LiveCap {
     /// Set once a recovery-record write failed for this cap, so the user hears
     /// about it once rather than every period.
     var reportedPersistFailure = false
-    /// Active strict-leeway timer for this cap's current duty-cycle edge.
+    /// The cap's one strict-leeway timer, created once and re-armed for every
+    /// duty-cycle edge (no per-edge timer source allocation).
     var timer: DispatchSourceTimer?
 
     init(key: String, name: String, percent: Double, targets: [CapTarget], gen: Int, at: Date = Date()) {
         self.key = key; self.name = name; self.percent = percent
         self.targets = targets; self.gen = gen; self.at = at
+        kq = kqueue()
     }
+
+    /// Cancel the timer and close the kqueue. Idempotent.
+    func shutdown() {
+        pending = nil
+        timer?.cancel()
+        timer = nil
+        if kq >= 0 { close(kq); kq = -1 }
+        watched.removeAll()
+        unwatched.removeAll()
+    }
+
+    deinit { if kq >= 0 { close(kq) } }
 
     private static let selfInfo = processBSDInfo(of: getpid())
 
@@ -530,6 +581,19 @@ final class Capper: @unchecked Sendable {
     /// How much of the way to the newly-computed ideal we move each period.
     /// Below ~1 the loop damps overshoot on bursty processes.
     private static let gain = 0.6
+    /// Step interval while a cap is not biting (measured and running free) or is
+    /// paused. A cap that is not stopping anything needs no 5 Hz control loop;
+    /// it re-engages within one of these once the group gets busy.
+    private static let idleStepMs = 1000
+    /// How often every target (not just the hot set) is re-measured.
+    private static let fullReadInterval = 0.95
+    /// The hot set covers at least this share of the group's CPU …
+    private static let hotCoverage = 0.95
+    /// … plus any pid above this (% of one core) — or above `hotStayPct` if it
+    /// is already hot, so a pid the cap is holding down doesn't fall out of the
+    /// set just because the cap is working.
+    private static let hotJoinPct = 1.0
+    private static let hotStayPct = 0.25
 
     private let queue = DispatchQueue(label: "processx.cap", qos: .userInitiated)
 
@@ -554,6 +618,9 @@ final class Capper: @unchecked Sendable {
     private var guardianFailures = 0
     private var nextGuardianAttempt: CFAbsoluteTime = 0
     private var guardianAttempts = 0
+    /// Last time `ensureGuardian` checked a live guardian (waitpid); a healthy
+    /// guardian is checked at most once a second, not every 200 ms period.
+    private var lastGuardianCheck: CFAbsoluteTime = 0
 
     /// Called on the main queue when a cap is refused or degraded because its
     /// recovery record could not be written.
@@ -605,13 +672,18 @@ final class Capper: @unchecked Sendable {
                 return
             }
             self.generation += 1
-            let c = LiveCap(key: key, name: name, percent: percent, targets: targets, gen: self.generation)
+            let c = LiveCap(key: key, name: name, percent: percent, targets: [], gen: self.generation)
+            // Admission verifies identity and arms the exit/exec watch; a pid that
+            // is already gone (or reused) never becomes a target. Nothing is
+            // stopped here.
+            c.targets = targets.filter { self.admit(c, $0) }
             self.caps[key] = c
             // Order is load-bearing: the recovery record and the guardian must both
             // exist before any process is suspended, not after. A record that did
             // not reach disk means no cap at all.
             guard self.persist() else {
                 self.caps.removeValue(forKey: key)
+                c.shutdown()
                 self.persist()
                 Audit.log("CAP      key=\(key) name=\(name) REFUSED: recovery record not written to \(CapPersistence.url.path)")
                 self.reportPersistFailure("Can't cap \(name) — couldn't write the crash-recovery record, so nothing was suspended")
@@ -639,6 +711,7 @@ final class Capper: @unchecked Sendable {
             guard let c = self.caps[key], c.paused != paused else { return }
             c.paused = paused
             if paused {
+                self.drain(c)              // an exec'd target we stopped is resumed here
                 // Unconditional for PIDs we stopped: a pending suspend continuation
                 // may already be queued, and `step` stops honouring the duty cycle
                 // from its next run — this makes the release immediate.
@@ -654,8 +727,14 @@ final class Capper: @unchecked Sendable {
             // measured across a pause boundary describes two different regimes.
             c.lastStamp = 0
             c.runFraction = 1
+            c.meters.removeAll()
+            c.hot = nil
             self.persist()
             Audit.log("CAP      key=\(key) \(paused ? "paused (app in front)" : "resumed")")
+            // A paused cap steps once a second; un-pausing re-engages now rather
+            // than at the next idle tick. `scheduleAfter` keeps one pending
+            // continuation per cap, so this cannot fork a second loop.
+            if !paused { self.step(key: key, gen: c.gen) }
         }
     }
 
@@ -704,14 +783,19 @@ final class Capper: @unchecked Sendable {
     }
 
     private func clearLocked(_ key: String) {
-        guard let c = caps.removeValue(forKey: key) else { return }
+        guard let c = caps[key] else { return }
+        // Before removal, so the emergency table keeps covering what we stopped
+        // until the SIGCONTs below; resumes an exec'd target we stopped.
+        drain(c)
+        caps.removeValue(forKey: key)
         c.gen = -1                                   // strands any pending continuation
-        c.timer?.cancel()
-        c.timer = nil
+        // Full identity check here, not the kqueue: uncapping is rare and is the
+        // one path that must be right even if the watch was never armed.
         for t in c.targets where c.stoppedByUs.contains(t.pid)
             && isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) {
             _ = kill(t.pid, SIGCONT)
         }
+        c.shutdown()
         c.stoppedByUs.removeAll()
         persist()
         if caps.isEmpty {
@@ -724,17 +808,24 @@ final class Capper: @unchecked Sendable {
     /// Swap a cap's pid set, resuming anything being dropped — a target removed
     /// during the stopped phase would otherwise never be resumed by anyone.
     private func retarget(_ c: LiveCap, to fresh: [CapTarget]) {
+        // Settle exits/execs first, so a pid that died and was reused since the
+        // last sample is treated as the newcomer it is, not as a kept target.
+        drain(c)
         let keep = Set(fresh.map(\.pid))
-        let existing = Set(c.targets.map(\.pid))
+        var dropped: Set<pid_t> = []
         for t in c.targets where !keep.contains(t.pid) {
             if c.stoppedByUs.remove(t.pid) != nil,
                isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) {
                 _ = kill(t.pid, SIGCONT)
             }
             c.dutyPids.remove(t.pid)
+            dropped.insert(t.pid)
         }
-        let newTargets = fresh.filter { !existing.contains($0.pid) }
-        c.targets = fresh
+        if !dropped.isEmpty { forget(c, dropped, alive: true) }
+        let existing = Set(c.targets.map(\.pid))
+        let newTargets = fresh.filter { !existing.contains($0.pid) && admit(c, $0) }
+        let admitted = Set(newTargets.map(\.pid))
+        c.targets = fresh.filter { existing.contains($0.pid) || admitted.contains($0.pid) }
         publishEmergency()
         if !newTargets.isEmpty {
             // Persist the new target list before anything can stop a newly
@@ -768,19 +859,149 @@ final class Capper: @unchecked Sendable {
         CapEmergency.set(pids)
     }
 
+    // MARK: identity — kqueue instead of polling
+
+    private static let zombieStatus: UInt32 = 5 // SZOMB from <sys/proc.h>
+
+    /// Admit `t` as a target of `c`: verify identity, arm an EVFILT_PROC
+    /// NOTE_EXIT|NOTE_EXEC watch, then verify again. The second check closes the
+    /// window between the first and EV_ADD (a pid that died and was reused in
+    /// between has a different start time), so once admitted a watched pid
+    /// cannot change identity without an event reaching `kq` first — and `kq`
+    /// is drained before every signal batch. Without a kqueue the target is
+    /// still admitted, but verified with `isSameProcess` before every signal,
+    /// exactly as before 1.2.12.
+    private func admit(_ c: LiveCap, _ t: CapTarget) -> Bool {
+        guard t.pid > 0, let info = processBSDInfo(of: t.pid), info.pbi_status != Self.zombieStatus,
+              executablePath(of: t.pid) == t.path else { return false }
+        let sec = UInt64(info.pbi_start_tvsec), usec = UInt64(info.pbi_start_tvusec)
+        if t.startedAtSec > 0, sec != t.startedAtSec || usec != t.startedAtUsec { return false }
+        if c.kq >= 0 {
+            // kevent64 for registration *and* drain: XNU fixes a kqueue's flavour
+            // on first use, and kevent64 reads nothing from knotes added through
+            // legacy kevent() (measured: exits and execs went unseen).
+            var ev = kevent64_s(ident: UInt64(t.pid), filter: Int16(EVFILT_PROC),
+                                flags: UInt16(EV_ADD | EV_ENABLE | EV_CLEAR),
+                                fflags: UInt32(NOTE_EXIT) | UInt32(NOTE_EXEC), data: 0, udata: 0, ext: (0, 0))
+            if kevent64(c.kq, &ev, 1, nil, 0, 0, nil) == 0 {
+                guard let again = processBSDInfo(of: t.pid), again.pbi_status != Self.zombieStatus,
+                      UInt64(again.pbi_start_tvsec) == sec, UInt64(again.pbi_start_tvusec) == usec,
+                      executablePath(of: t.pid) == t.path else {
+                    unwatch(c, t.pid)
+                    return false
+                }
+                c.watched[t.pid] = (sec, usec)
+                c.unwatched.remove(t.pid)
+                return true
+            }
+            if errno == ESRCH { return false }
+        }
+        c.unwatched.insert(t.pid)
+        return true
+    }
+
+    private func unwatch(_ c: LiveCap, _ pid: pid_t) {
+        guard c.kq >= 0 else { return }
+        var ev = kevent64_s(ident: UInt64(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_DELETE),
+                            fflags: 0, data: 0, udata: 0, ext: (0, 0))
+        _ = kevent64(c.kq, &ev, 1, nil, 0, 0, nil)
+    }
+
+    /// True while `pid` is still the process admitted under that pid: alive,
+    /// not a zombie, same kernel start time. Survives exec (same process,
+    /// new image), which is what makes it the right check for a resume.
+    private func stillAdmitted(_ c: LiveCap, _ pid: pid_t) -> Bool {
+        guard let id = c.watched[pid], let info = processBSDInfo(of: pid),
+              info.pbi_status != Self.zombieStatus else { return false }
+        return UInt64(info.pbi_start_tvsec) == id.sec && UInt64(info.pbi_start_tvusec) == id.usec
+    }
+
+    /// Apply pending exit/exec events without blocking. Runs at the top of every
+    /// step and right before every SIGSTOP batch, so a watched pid is signalled
+    /// only after the kernel has said whether it is still the process admitted.
+    /// An exec'd target is resumed if we stopped it (it is the same process) and
+    /// dropped — the next sample re-admits it under its new image if it still
+    /// belongs to the group. An exited one is simply forgotten.
+    ///
+    /// `kevent64` with `KEVENT_FLAG_IMMEDIATE`, not `kevent` with a zero
+    /// timeout: measured, the zero-timeout form (and `poll` on the kqueue) costs
+    /// the process one wakeup per call even with nothing pending — 10 extra
+    /// wakeups a second while a cap is biting. The immediate flag costs none.
+    private func drain(_ c: LiveCap) {
+        guard c.kq >= 0, !c.watched.isEmpty else { return }
+        var exited: Set<pid_t> = [], execed: Set<pid_t> = []
+        let cap = c.events.count
+        while true {
+            let n = Int(kevent64(c.kq, nil, 0, &c.events, Int32(cap), UInt32(KEVENT_FLAG_IMMEDIATE), nil))
+            guard n > 0 else { break }
+            for i in 0..<n {
+                let e = c.events[i]
+                let pid = pid_t(truncatingIfNeeded: e.ident)
+                if e.fflags & UInt32(NOTE_EXIT) != 0 || e.flags & (UInt16(EV_EOF) | UInt16(EV_ERROR)) != 0 {
+                    exited.insert(pid)
+                } else if e.fflags & UInt32(NOTE_EXEC) != 0 {
+                    execed.insert(pid)
+                }
+            }
+            if n < cap { break }
+        }
+        guard !exited.isEmpty || !execed.isEmpty else { return }
+        execed.subtract(exited)
+        // An exit report for a pid we stopped that is, on a second look, still
+        // the admitted process (a spuriouse.flags & (UInt16(EV_EOF) | UInt16(EV_ERROR)) must not strand it.
+        for pid in exited.union(execed) where c.stoppedByUs.contains(pid) && stillAdmitted(c, pid) {
+            _ = kill(pid, SIGCONT)
+        }
+        if !exited.isEmpty { forget(c, exited, alive: false) }
+        if !execed.isEmpty { forget(c, execed, alive: true) }
+    }
+
+    /// Drop `pids` from `c` entirely. Callers have already resumed anything that
+    /// needed resuming.
+    private func forget(_ c: LiveCap, _ pids: Set<pid_t>, alive: Bool) {
+        for pid in pids {
+            if c.watched.removeValue(forKey: pid) != nil, alive { unwatch(c, pid) }
+            c.unwatched.remove(pid)
+            c.meters.removeValue(forKey: pid)
+            c.hot?.remove(pid)
+        }
+        c.targets.removeAll { pids.contains($0.pid) }
+        c.stoppedByUs.subtract(pids)
+        c.dutyPids.subtract(pids)
+        publishEmergency()
+    }
+
+    /// The pre-1.2.12 per-period prune, now only for targets without a watch.
+    private func pruneUnwatched(_ c: LiveCap) {
+        guard !c.unwatched.isEmpty else { return }
+        let gone = Set(c.targets.filter { t in
+            c.unwatched.contains(t.pid)
+                && !isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec)
+        }.map(\.pid))
+        if !gone.isEmpty { forget(c, gone, alive: false) }
+    }
+
+    /// May `t` be signalled right now? Watched: yes once `drain` has run (it
+    /// would have been forgotten otherwise). Unwatched: full identity check.
+    private func signallable(_ c: LiveCap, _ t: CapTarget) -> Bool {
+        if c.watched[t.pid] != nil { return true }
+        return c.unwatched.contains(t.pid)
+            && isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec)
+    }
+
+    // MARK: duty cycle
+
     /// SIGSTOP each candidate that is still the same process and was not already
     /// suspended by someone else. A pid joins `dutyPids` — and so the on-disk
     /// `stoppedByUs` the guardian reads — before its first SIGSTOP; if that write
-    /// fails, the pid is not stopped.
+    /// fails, the pid is not stopped. Callers `drain` first.
     private func stopTargets(_ c: LiveCap, _ candidates: [CapTarget]) {
         var toStop: [CapTarget] = []
         var membershipChanged = false
         for t in candidates {
-            guard isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) else {
-                continue
-            }
+            guard signallable(c, t) else { continue }
             if !c.stoppedByUs.contains(t.pid),
-               processBSDInfo(of: t.pid)?.pbi_status == Sampler.stoppedStatus {
+               processStatus(of: t.pid) == Sampler.stoppedStatus {
                 // Already stopped by something else (e.g. lldb): not ours to
                 // stop, and not ours to resume after a crash either.
                 if c.dutyPids.remove(t.pid) != nil { membershipChanged = true }
@@ -809,44 +1030,110 @@ final class Capper: @unchecked Sendable {
         publishEmergency()
     }
 
+    /// Stop the hot set: every pid that matters to the group's CPU. Stopping
+    /// 84 idle helpers to hold 6 busy ones costs 168 signals a period and
+    /// changes nothing the cap can measure.
     private func suspend(_ c: LiveCap) {
         guard c.running else { return }
-        stopTargets(c, c.targets)
+        drain(c)
+        stopTargets(c, c.targets.filter { isHot(c, $0.pid) })
         c.running = false
+    }
+
+    private func isHot(_ c: LiveCap, _ pid: pid_t) -> Bool {
+        guard let hot = c.hot else { return true }
+        return hot.contains(pid) || c.meters[pid]?.rate == nil
     }
 
     private func resume(_ c: LiveCap) {
         guard !c.running else { return }
-        for t in c.targets where c.stoppedByUs.contains(t.pid) {
-            if isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) {
-                _ = kill(t.pid, SIGCONT)
+        for pid in c.stoppedByUs {
+            if c.watched[pid] == nil {
+                guard let t = c.targets.first(where: { $0.pid == pid }), signallable(c, t) else { continue }
             }
+            _ = kill(pid, SIGCONT)
         }
         c.stoppedByUs.removeAll()
         c.running = true
         publishEmergency()
     }
 
-    /// One period: prune, measure, correct, then run-then-stop on a timer.
+    /// Read CPU for the pids that need it this step — the hot set every period,
+    /// everything about once a second — and return the group's CPU (% of one
+    /// core) as the sum of each pid's latest rate, nil while nothing has a rate.
+    private func measure(_ c: LiveCap, now: CFAbsoluteTime) -> Double? {
+        let full = c.hot == nil || now - c.lastFullRead >= Self.fullReadInterval
+        // Pids without a rate are hot by default; re-rank as soon as they have
+        // one, so idle helpers stop being stopped after one period, not one second.
+        let rerank = full || c.targets.contains { c.meters[$0.pid]?.rate == nil }
+        for t in c.targets {
+            let pid = t.pid
+            if !full, let hot = c.hot, !hot.contains(pid), c.meters[pid] != nil { continue }
+            guard let ticks = Self.cpuTicks(pid) else { continue }
+            if var m = c.meters[pid] {
+                if ticks >= m.ticks, now > m.at {
+                    m.rate = Double(ticks - m.ticks) * Sampler.ticksToNanos / 1_000_000_000 / (now - m.at) * 100
+                } else {
+                    m.rate = nil                     // counter went backwards: re-baseline
+                }
+                m.ticks = ticks
+                m.at = now
+                c.meters[pid] = m
+            } else {
+                c.meters[pid] = PidMeter(ticks: ticks, at: now, rate: nil)
+            }
+        }
+        if full { c.lastFullRead = now }
+        if rerank { recomputeHot(c) }
+        var total = 0.0, any = false
+        for t in c.targets {
+            if let r = c.meters[t.pid]?.rate { total += r; any = true }
+        }
+        return any ? total : nil
+    }
+
+    /// The hot set: every pid above `hotJoinPct` (`hotStayPct` if already hot),
+    /// every pid with no rate yet, and then the busiest of the rest until at
+    /// least `hotCoverage` of the group's CPU is inside.
+    private func recomputeHot(_ c: LiveCap) {
+        let was = c.hot
+        var hot: Set<pid_t> = []
+        var rest: [(pid: pid_t, rate: Double)] = []
+        var total = 0.0, covered = 0.0
+        for t in c.targets {
+            guard let r = c.meters[t.pid]?.rate else { hot.insert(t.pid); continue }
+            total += r
+            let bar = (was?.contains(t.pid) ?? false) ? Self.hotStayPct : Self.hotJoinPct
+            if r > bar {
+                hot.insert(t.pid)
+                covered += r
+            } else if r > 0 {
+                rest.append((t.pid, r))
+            }
+        }
+        if covered < Self.hotCoverage * total {
+            rest.sort { $0.rate > $1.rate }
+            for e in rest {
+                guard covered < Self.hotCoverage * total else { break }
+                hot.insert(e.pid)
+                covered += e.rate
+            }
+        }
+        c.hot = hot
+    }
+
+    /// One period: settle identity, measure, correct, then run-then-stop on the
+    /// cap's timer.
     private func step(key: String, gen: Int) {
         guard let c = caps[key], c.gen == gen else { return }
 
         ensureGuardian()
+        drain(c)
+        pruneUnwatched(c)
 
-        let before = c.targets.count
-        c.targets.removeAll { t in
-            !isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec)
-        }
-        if c.targets.count != before {
-            let live = Set(c.targets.map(\.pid))
-            c.stoppedByUs.formIntersection(live)
-            c.dutyPids.formIntersection(live)
-            publishEmergency()
-        }
         guard !c.targets.isEmpty else {
             caps.removeValue(forKey: key)
-            c.timer?.cancel()
-            c.timer = nil
+            c.shutdown()
             persist()
             if caps.isEmpty {
                 stopGuardian()
@@ -856,37 +1143,31 @@ final class Capper: @unchecked Sendable {
             return
         }
 
-        // Paused: keep the loop alive (so pruning still runs and un-pausing needs
-        // no restart), but never stop anything and never measure — the controller
-        // starts clean when the pause ends.
+        // Paused: keep the loop alive (so exits are still noticed and un-pausing
+        // needs no restart), but never stop anything and never measure — the
+        // controller starts clean when the pause ends.
         if c.paused {
             resume(c)
             c.achieved = 0
-            scheduleAfter(ms: Self.periodMs, for: c) { [weak self] in
+            scheduleAfter(ms: Self.idleStepMs, for: c) { [weak self] in
                 self?.step(key: key, gen: gen)
             }
             return
         }
 
         let now = CFAbsoluteTimeGetCurrent()
-        let ticks = c.targets.reduce(UInt64(0)) { $0 &+ (Self.cpuTicks($1.pid) ?? 0) }
-        // A drop means the target set changed under us; skip one correction rather
-        // than feed the controller a negative delta.
-        if c.lastStamp > 0, ticks >= c.lastTicks {
-            let elapsed = now - c.lastStamp
-            if elapsed > 0 {
-                let ns = Double(ticks - c.lastTicks) * Sampler.ticksToNanos
-                c.achieved = ns / 1_000_000_000 / elapsed * 100
-                // CPU is very nearly linear in run time, so the ideal fraction is
-                // just the current one scaled by how far off we are. An idle group
-                // (achieved ≈ 0) is pushed back to full speed: a cap is a ceiling,
-                // never a floor.
-                let target = max(c.percent, 0.5)
-                let ideal = c.achieved < 0.05 ? 1.0 : min(1.0, c.runFraction * target / c.achieved)
-                c.runFraction = min(1, max(Self.minFraction, c.runFraction + Self.gain * (ideal - c.runFraction)))
-            }
+        let measured = c.lastStamp > 0
+        let groupCPU = measure(c, now: now)
+        if measured, let achieved = groupCPU {
+            c.achieved = achieved
+            // CPU is very nearly linear in run time, so the ideal fraction is
+            // just the current one scaled by how far off we are. An idle group
+            // (achieved ≈ 0) is pushed back to full speed: a cap is a ceiling,
+            // never a floor.
+            let target = max(c.percent, 0.5)
+            let ideal = achieved < 0.05 ? 1.0 : min(1.0, c.runFraction * target / achieved)
+            c.runFraction = min(1, max(Self.minFraction, c.runFraction + Self.gain * (ideal - c.runFraction)))
         }
-        c.lastTicks = ticks
         c.lastStamp = now
 
         let runMs = min(Self.periodMs,
@@ -894,7 +1175,10 @@ final class Capper: @unchecked Sendable {
         resume(c)
 
         guard runMs < Self.periodMs else {
-            scheduleAfter(ms: Self.periodMs, for: c) { [weak self] in
+            // Not biting. Once measured, check back once a second rather than
+            // five times; until then, measure again at the normal period.
+            let next = measured && groupCPU != nil ? Self.idleStepMs : Self.periodMs
+            scheduleAfter(ms: next, for: c) { [weak self] in
                 self?.step(key: key, gen: gen)
             }
             return
@@ -909,14 +1193,24 @@ final class Capper: @unchecked Sendable {
         }
     }
 
+    /// Arm the cap's single timer for `block`, replacing whatever was pending.
+    /// One timer source per cap for its whole life, re-armed per edge — never
+    /// more than one continuation in flight, so a direct `step` call (unpause)
+    /// cannot start a second loop.
     private func scheduleAfter(ms: Int, for c: LiveCap, _ block: @escaping () -> Void) {
-        c.timer?.cancel()
-        let t = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
-        t.schedule(deadline: .now() + .milliseconds(ms), leeway: .milliseconds(0))
-        t.setEventHandler { [weak t] in
-            t?.cancel()
-            block()
+        c.pending = block
+        let deadline = DispatchTime.now() + .milliseconds(ms)
+        if let t = c.timer {
+            t.schedule(deadline: deadline, leeway: .milliseconds(0))
+            return
         }
+        let t = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        t.setEventHandler { [weak c] in
+            guard let c, let next = c.pending else { return }
+            c.pending = nil
+            next()
+        }
+        t.schedule(deadline: deadline, leeway: .milliseconds(0))
         c.timer = t
         t.resume()
     }
@@ -993,6 +1287,12 @@ final class Capper: @unchecked Sendable {
     }
 
     private func ensureGuardian() {
+        // A live guardian is our unreaped child; checking it (waitpid) once a
+        // second is plenty. With no guardian, `nextGuardianAttempt` already
+        // paces respawns, so the backoff schedule is unchanged.
+        let now = CFAbsoluteTimeGetCurrent()
+        if guardianPid > 0, now - lastGuardianCheck < 1.0 { return }
+        lastGuardianCheck = now
         if guardianAlive() {
             // A guardian that has stayed up for a while has earned a clean slate.
             if guardianFailures > 0, CFAbsoluteTimeGetCurrent() - guardianSpawnedAt > 30 { guardianFailures = 0 }
