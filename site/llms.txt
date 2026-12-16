@@ -16,8 +16,8 @@
 - **Category:** macOS process explorer / process monitor / task manager / system monitor / process priority manager / CPU throttling utility
 - **Price:** Free, open source
 - **Platform:** macOS. The native menu-bar app targets macOS 26 (Swift 6.2 toolchain); the local web app needs Node 18+. Both work on Apple Silicon and Intel.
-- **Latest version:** 1.2.11
-- **Download (notarized, universal):** https://github.com/avantigroupai/ProcessX/releases/download/v1.2.11/ProcessX-1.2.11-universal.dmg — a disk image; open it and drag ProcessX to the Applications folder beside it. The image and the app inside are each signed, notarized and stapled by Apple, so it opens with no Gatekeeper warning even on a first launch with no network; runs on Apple Silicon and Intel. A zip is also published at https://github.com/avantigroupai/ProcessX/releases/download/v1.2.11/ProcessX-1.2.11-universal.zip
+- **Latest version:** 1.2.12
+- **Download (notarized, universal):** https://github.com/avantigroupai/ProcessX/releases/download/v1.2.12/ProcessX-1.2.12-universal.dmg — a disk image; open it and drag ProcessX to the Applications folder beside it. The image and the app inside are each signed, notarized and stapled by Apple, so it opens with no Gatekeeper warning even on a first launch with no network; runs on Apple Silicon and Intel. A zip is also published at https://github.com/avantigroupai/ProcessX/releases/download/v1.2.12/ProcessX-1.2.12-universal.zip
 - **Source:** https://github.com/avantigroupai/ProcessX
 - **Website:** https://avantigroupai.github.io/processx-web/
 - **Privacy:** No telemetry, no network calls, no account, no background daemon
@@ -83,6 +83,17 @@ Crash safety has four layers (1.2.10):
 4. Orphans are released at the next launch.
 
 Every layer resumes only processes ProcessX itself stopped that are still stopped.
+
+Self-cost (1.2.12): ProcessX's own CPU use has a policy — at most 2% of one core,
+under 0.5% with nothing on screen, under 1.5% while holding a hard cap — and a
+real gate, `ProcessX --selfcost`, that measures it in fresh child processes
+(own CPU, syscalls, Mach calls, wakeups) and checks a 90-process cap still holds
+its target. With nothing on screen the process table is walked every 4 s instead
+of 2 s (still every 2 s while a cap is held or Auto-tame is on), executable
+paths are cached, per-process GPU is read only while a window or the menu is
+open, and a hard cap tracks its targets' identity with a kqueue exit/exec watch
+instead of re-reading every target's path and start time five times a second.
+It stops only the processes that carry the group's CPU, not every helper.
 
 ## What makes it different
 
