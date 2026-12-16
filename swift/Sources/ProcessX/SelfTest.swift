@@ -1212,16 +1212,26 @@ enum SelfTest {
             // launchd via a shell that exits immediately.
             let spawn = Process()
             spawn.executableURL = URL(fileURLWithPath: "/bin/sh")
-            spawn.arguments = ["-c", "/usr/bin/yes > /dev/null 2>&1 & echo $!"]
+            // Four `yes` in one group: the alert is decided on *group* CPU, and on a
+            // heavily loaded Mac a single `yes` can get well under 25 % of a core
+            // (measured 5–19 % on a shared machine at load 25–300), failing this
+            // check for reasons that have nothing to do with the streak logic. The
+            // threshold stays 25 %.
+            spawn.arguments = ["-c", "for i in 1 2 3 4; do /usr/bin/yes > /dev/null 2>&1 & echo $!; done"]
             let pipe = Pipe()
             spawn.standardOutput = pipe
             do {
                 try spawn.run()
                 let out = pipe.fileHandleForReading.readDataToEndOfFile()
                 spawn.waitUntilExit()
-                guard let pid = pid_t(String(decoding: out, as: UTF8.self)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                let burners = String(decoding: out, as: UTF8.self)
+                    .split(whereSeparator: \.isNewline).compactMap { pid_t($0) }
+                guard let pid = burners.first else {
                     check("spawned a detached burner", false, "no pid on stdout"); return
+                }
+                defer {
+                    m.restore(pids: burners)        // Slow Down below throttles the whole group
+                    for b in burners { _ = kill(b, SIGCONT); _ = kill(b, SIGTERM) }
                 }
                 Thread.sleep(forTimeInterval: 0.6)
                 m.tick()   // first sample of a never-before-seen pid: no prior total to diff against, cpuPct reads 0
