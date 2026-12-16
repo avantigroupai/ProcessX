@@ -606,7 +606,7 @@ final class Monitor: ObservableObject {
     /// Re-check pid + path + kernel start time immediately before `setpriority`.
     /// A sample can be a couple of seconds old; the pid may have been recycled.
     @discardableResult
-    static func setBackgroundIfSameProcess(
+    nonisolated static func setBackgroundIfSameProcess(
         _ pid: pid_t,
         _ on: Bool,
         path: String,

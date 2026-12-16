@@ -545,7 +545,7 @@ enum DiskCleanupEngine {
 
     // MARK: - Filesystem Helpers
 
-    private static func isSymlink(_ path: String) -> Bool {
+    static func isSymlink(_ path: String) -> Bool {
         var st = stat()
         guard lstat(path, &st) == 0 else { return false }
         return (st.st_mode & S_IFMT) == S_IFLNK

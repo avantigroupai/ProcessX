@@ -59,9 +59,9 @@ final class ThrottleStore {
     private(set) var records: [pid_t: ThrottleRecord] = [:]
     private let url: URL
 
-    init() {
+    init(url: URL? = nil) {
         let dir = SecureIO.processXSupportDirectory()
-        url = dir.appendingPathComponent("throttles.json")
+        self.url = url ?? dir.appendingPathComponent("throttles.json")
         load()
     }
 

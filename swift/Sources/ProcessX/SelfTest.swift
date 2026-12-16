@@ -1706,8 +1706,190 @@ enum SelfTest {
         check("missing app resolves to nil", missingApp == nil)
 
         runKernelReviewFixes()
+        runAgentCLITests()
 
         print("\n\(failures == 0 ? "ALL PASS" : "\(failures) FAILURE(S)")")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    private static func runAgentCLITests() {
+        print("\n[agent cli] headless --json status, slow/unslow, cleanup --from-stdin, repl undo")
+
+        let fm = FileManager.default
+        let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("processx-cli-selftest-\(getpid())")
+        try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let storeURL = tmpDir.appendingPathComponent("throttles.json")
+        let store = ThrottleStore(url: storeURL)
+
+        // 1. status --json payload
+        let status = AgentCLI.collectStatus(limit: 5, sampleIntervalMicros: 50_000, store: store)
+        check("status schemaVersion == 1", status.schemaVersion == 1)
+        check("status reports cores > 0", status.cpu.cores > 0)
+        check("status reports memory & disk totals", status.memory.totalBytes > 0 && status.disk.totalBytes > 0)
+        check("status topProcesses bounded by limit", !status.topProcesses.isEmpty && status.topProcesses.count <= 5)
+        if let jsonData = AgentCLI.encodeJSON(status),
+           let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+            check("status JSON encodes cpu/memory/disk/topProcesses",
+                  obj["cpu"] != nil && obj["memory"] != nil && obj["disk"] != nil && obj["topProcesses"] != nil)
+        } else {
+            check("status JSON encodes cleanly", false)
+        }
+
+        // 2. slow / unslow round-trip on real child process
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        do {
+            try child.run()
+            let pid = child.processIdentifier
+            defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+
+            let slowRes = AgentCLI.applyThrottle(target: "\(pid)", slow: true, store: store)
+            if case .success(let p) = slowRes {
+                check("CLI slow reports normal -> background",
+                      p.pid == pid && p.priorState == "normal" && p.newState == "background" && p.changed && p.protectedSkipped.isEmpty)
+            } else {
+                check("CLI slow succeeds on child", false)
+            }
+
+            let afterSlow = Sampler().sample().first(where: { $0.pid == pid })
+            check("kernel priority moved to bgBand after CLI slow", (afterSlow?.priority ?? 99) <= Sampler.bgBand)
+
+            let unslowRes = AgentCLI.applyThrottle(target: "\(pid)", slow: false, store: store)
+            if case .success(let p) = unslowRes {
+                check("CLI unslow reports background -> normal",
+                      p.pid == pid && p.priorState == "background" && p.newState == "normal" && p.changed)
+            } else {
+                check("CLI unslow succeeds on child", false)
+            }
+
+            let afterUnslow = Sampler().sample().first(where: { $0.pid == pid })
+            check("kernel priority restored after CLI unslow", (afterUnslow?.priority ?? 0) > Sampler.bgBand)
+
+            // 3. REPL session undo
+            let session = AgentCLI.REPLSession(store: store)
+            if case .success(let p2) = AgentCLI.applyThrottle(target: "\(pid)", slow: true, store: store) {
+                session.recordSlowed(from: p2)
+                check("REPL session tracks slowed child", session.summary().activeSlowedCount == 1)
+                let undo = session.undoAll()
+                check("REPL undo restores tracked child", undo.restoredCount == 1 && undo.restoredPids == [pid])
+                check("REPL session empty after undo", session.summary().activeSlowedCount == 0)
+            } else {
+                check("REPL slow succeeds on child", false)
+            }
+        } catch {
+            check("spawn /bin/sleep for CLI throttle test", false, error.localizedDescription)
+        }
+
+        // 4. Protected targets never slowed
+        if case .success(let selfSkip) = AgentCLI.applyThrottle(target: "\(getpid())", slow: true, store: store) {
+            check("CLI slow refuses ProcessX itself", !selfSkip.changed && !selfSkip.protectedSkipped.isEmpty)
+        } else {
+            check("CLI slow self returns structured skip", false)
+        }
+
+        let syntheticProtected = [
+            ProcSample(pid: 90001, ppid: 1, uid: getuid(), name: "WindowServer",
+                       path: "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer",
+                       rss: 100, priority: 31, cpuPct: 5),
+            ProcSample(pid: 90002, ppid: 1, uid: getuid(), name: "Terminal",
+                       path: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+                       rss: 100, priority: 31, cpuPct: 1),
+            ProcSample(pid: 90003, ppid: 90002, uid: getuid(), name: "zsh",
+                       path: "/bin/zsh", rss: 100, priority: 31, cpuPct: 0.5)
+        ]
+        for targetName in ["WindowServer", "Terminal", "zsh"] {
+            if case .success(let res) = AgentCLI.applyThrottle(
+                target: targetName, slow: true, store: store, procsOverride: syntheticProtected
+            ) {
+                check("CLI slow skips protected \(targetName)", !res.changed && !res.protectedSkipped.isEmpty)
+            } else {
+                check("CLI slow skips protected \(targetName)", false)
+            }
+        }
+
+        // 5. cleanup --from-stdin --dry-run & --apply on isolated temp home
+        let fakeHome = tmpDir.appendingPathComponent("home")
+        let safeCache = fakeHome.appendingPathComponent("Library/Caches/com.example.testcache")
+        let protectedClaude = fakeHome.appendingPathComponent(".claude/projects")
+        let protectedDocs = fakeHome.appendingPathComponent("Documents")
+        let linkPath = fakeHome.appendingPathComponent("Library/Caches/symlink-escape")
+        try? fm.createDirectory(at: safeCache, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: protectedClaude, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: protectedDocs, withIntermediateDirectories: true)
+        let cacheFile = safeCache.appendingPathComponent("artifact.bin")
+        let claudeFile = protectedClaude.appendingPathComponent("transcript.jsonl")
+        let docsFile = protectedDocs.appendingPathComponent("notes.txt")
+        try? Data(repeating: 0x41, count: 2048).write(to: cacheFile)
+        try? Data("keep-claude".utf8).write(to: claudeFile)
+        try? Data("keep-docs".utf8).write(to: docsFile)
+        try? fm.createSymbolicLink(atPath: linkPath.path, withDestinationPath: "/tmp")
+
+        let diskxJSON = """
+        {
+          "findings": [
+            { "path": "~/Library/Caches/com.example.testcache", "title": "Example Cache", "owner": "test", "detector": "caches", "bytes": 2048, "reclaimable_bytes": 2048 },
+            { "path": "~/.claude/projects", "title": "Claude Logs", "owner": "claude", "detector": "agent", "bytes": 11, "reclaimable_bytes": 11 },
+            { "path": "~/Documents", "title": "Documents", "owner": "user", "detector": "docs", "bytes": 9, "reclaimable_bytes": 9 },
+            { "path": "~/Library/Caches/symlink-escape", "title": "Symlink", "owner": "evil", "detector": "link", "bytes": 0, "reclaimable_bytes": 0 },
+            { "path": "/etc", "title": "System", "owner": "root", "detector": "sys", "bytes": 0, "reclaimable_bytes": 0 }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let sem = DispatchSemaphore(value: 0)
+        var dryPayload: AgentCLI.CleanupPayload?
+        var dryErr: String?
+        Task.detached {
+            let (p, e) = await AgentCLI.executeCleanup(dryRun: true, fromStdin: true, stdinData: diskxJSON, home: fakeHome.path)
+            dryPayload = p; dryErr = e
+            sem.signal()
+        }
+        sem.wait()
+
+        check("cleanup --from-stdin --dry-run succeeds", dryErr == nil && dryPayload != nil)
+        check("cleanup --from-stdin --dry-run accepts only safe cache",
+              dryPayload?.mode == "dry-run"
+              && dryPayload?.stdinCandidates.count == 1
+              && dryPayload?.stdinCandidates.first?.fileCount == 1
+              && (dryPayload?.totalReclaimableBytes ?? 0) >= 2048)
+        check("cleanup --from-stdin --dry-run rejects all 4 unsafe paths", dryPayload?.rejected.count == 4)
+        check("cleanup --dry-run leaves cache file intact", fm.fileExists(atPath: cacheFile.path))
+
+        var applyPayload: AgentCLI.CleanupPayload?
+        var applyErr: String?
+        Task.detached {
+            let (p, e) = await AgentCLI.executeCleanup(dryRun: false, fromStdin: true, stdinData: diskxJSON, home: fakeHome.path)
+            applyPayload = p; applyErr = e
+            sem.signal()
+        }
+        sem.wait()
+
+        check("cleanup --from-stdin --apply succeeds", applyErr == nil && applyPayload?.mode == "apply")
+        check("cleanup --from-stdin --apply deleted 1 safe file", applyPayload?.execution?.deletedFiles == 1)
+        check("cleanup --apply removed cache file", !fm.fileExists(atPath: cacheFile.path))
+        check("cleanup --apply preserved .claude & Documents",
+              fm.fileExists(atPath: claudeFile.path) && fm.fileExists(atPath: docsFile.path))
+
+        // 6. Headless subprocess invocation (zero GUI window crash)
+        let cliProc = Process()
+        cliProc.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        cliProc.arguments = ["status", "--json", "--limit", "3"]
+        let outPipe = Pipe()
+        cliProc.standardOutput = outPipe
+        cliProc.standardError = Pipe()
+        do {
+            try cliProc.run()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            cliProc.waitUntilExit()
+            let parsed = (try? JSONSerialization.jsonObject(with: outData)) as? [String: Any]
+            check("headless subprocess `ProcessX status --json` exits 0 with valid JSON",
+                  cliProc.terminationStatus == 0 && (parsed?["schemaVersion"] as? Int) == 1)
+        } catch {
+            check("headless subprocess `ProcessX status --json`", false, error.localizedDescription)
+        }
     }
 }

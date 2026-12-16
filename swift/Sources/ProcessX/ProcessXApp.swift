@@ -39,6 +39,7 @@ struct ProcessXApp: App {
                             parentStartSec: startSec, parentStartUsec: startUsec)
         }
         if args.contains("--selftest") { MainActor.assumeIsolated { SelfTest.run() } }
+        AgentCLI.handleIfCLI(args)
         // The self-CPU policy gate: fresh child processes, real load, real budgets.
         if args.contains("--selfcost-child") { MainActor.assumeIsolated { SelfCost.runChild(args) } }
         if args.contains("--selfcost") { MainActor.assumeIsolated { SelfCost.runParent(args) } }
