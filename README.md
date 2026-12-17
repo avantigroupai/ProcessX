@@ -25,7 +25,7 @@ brew install --cask avantigroupai/tap/processx
 
 ### 2. Direct Notarized `.dmg` (macOS 26+, Apple Silicon & Intel)
 
-Download [`ProcessX-1.2.12-universal.dmg`](https://github.com/avantigroupai/ProcessX/releases/download/v1.2.12/ProcessX-1.2.12-universal.dmg) from [GitHub Releases](https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.12) and drag `ProcessX.app` to `/Applications`.
+Download [`ProcessX-1.2.13-universal.dmg`](https://github.com/avantigroupai/ProcessX/releases/download/v1.2.13/ProcessX-1.2.13-universal.dmg) from [GitHub Releases](https://github.com/avantigroupai/ProcessX/releases/tag/v1.2.13) and drag `ProcessX.app` to `/Applications`.
 
 ## Why no other macOS tool can do a CPU cap like ProcessX
 

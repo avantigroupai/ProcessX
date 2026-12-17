@@ -16,8 +16,8 @@
 - **Category:** macOS process explorer / process monitor / task manager / system monitor / process priority manager / CPU throttling utility
 - **Price:** Free, open source
 - **Platform:** macOS. The native menu-bar app targets macOS 26 (Swift 6.2 toolchain); the local web app needs Node 18+. Both work on Apple Silicon and Intel.
-- **Latest version:** 1.2.12
-- **Download (notarized, universal):** https://github.com/avantigroupai/ProcessX/releases/download/v1.2.12/ProcessX-1.2.12-universal.dmg — a disk image; open it and drag ProcessX to the Applications folder beside it. The image and the app inside are each signed, notarized and stapled by Apple, so it opens with no Gatekeeper warning even on a first launch with no network; runs on Apple Silicon and Intel. A zip is also published at https://github.com/avantigroupai/ProcessX/releases/download/v1.2.12/ProcessX-1.2.12-universal.zip
+- **Latest version:** 1.2.13
+- **Download (notarized, universal):** https://github.com/avantigroupai/ProcessX/releases/download/v1.2.13/ProcessX-1.2.13-universal.dmg — a disk image; open it and drag ProcessX to the Applications folder beside it. The image and the app inside are each signed, notarized and stapled by Apple, so it opens with no Gatekeeper warning even on a first launch with no network; runs on Apple Silicon and Intel. A zip is also published at https://github.com/avantigroupai/ProcessX/releases/download/v1.2.13/ProcessX-1.2.13-universal.zip
 - **Source:** https://github.com/avantigroupai/ProcessX
 - **Website:** https://avantigroupai.github.io/processx-web/
 - **Privacy:** No telemetry, no network calls, no account, no background daemon
@@ -90,10 +90,15 @@ real gate, `ProcessX --selfcost`, that measures it in fresh child processes
 (own CPU, syscalls, Mach calls, wakeups) and checks a 90-process cap still holds
 its target. With nothing on screen the process table is walked every 4 s instead
 of 2 s (still every 2 s while a cap is held or Auto-tame is on), executable
-paths are cached, per-process GPU is read only while a window or the menu is
-open, and a hard cap tracks its targets' identity with a kqueue exit/exec watch
+paths are cached, per-process GPU is read only while the main window is open (or
+the menu is sorted by GPU), and a hard cap tracks its targets' identity with a kqueue exit/exec watch
 instead of re-reading every target's path and start time five times a second.
 It stops only the processes that carry the group's CPU, not every helper.
+Since 1.2.13 the open menu itself is held to the same budget: its rows have a
+measured fixed height and no longer re-measure every refresh, its buttons are
+rebuilt only when what they show changes, and the per-row quit control builds
+its native menu on click instead of keeping a pop-up button per row. With only
+the menu open, free space is re-queried once a minute rather than every 10 s.
 
 ## What makes it different
 
