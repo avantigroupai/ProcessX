@@ -1510,6 +1510,10 @@ struct QuitMenu: View {
     /// action one unconfirmed click away. An app-modal alert is its own window and
     /// outlives the thing that opened it.
     private func confirm(_ mode: Quit.Mode) {
+        Self.confirm(title: title, count: count, mode: mode, action: action)
+    }
+
+    static func confirm(title: String, count: Int, mode: Quit.Mode, action: (Quit.Mode) -> Void) {
         let alert = NSAlert()
         alert.alertStyle = mode == .force ? .critical : .warning
         alert.messageText = mode == .force ? "Force quit \(title)?" : "Quit \(title)?"
@@ -1535,6 +1539,75 @@ struct QuitMenu: View {
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn { action(mode) }
     }
+}
+
+/// `QuitMenu` for the menu-bar popover: the same glyph, items, wording and
+/// confirmations, with the native menu built when the glyph is clicked.
+///
+/// A SwiftUI `Menu` is a live `NSPopUpButton`. The popover's lazy list
+/// re-sorts by CPU every refresh, so rows keep entering and leaving the part
+/// it keeps built, and each time it constructed a new pop-up button for the
+/// row — profiled, the largest single cost of an open menu. Here a row holds a
+/// plain glyph; the `NSMenu` exists only between the click and the choice.
+/// The menu opens at the click rather than hanging off the control's edge.
+struct QuitGlyphMenu: View {
+    let title: String
+    var refusal: String?
+    var count: Int = 1
+    let action: (Quit.Mode) -> Void
+
+    /// Matches what the pop-up drew, measured against it in the popover: the
+    /// symbol at the regular control size (13 pt), in the control text colour
+    /// (it ignored the label's own style), 3 pt in from the leading edge of a
+    /// 21 pt control that is clickable across its whole width. A refused quit
+    /// draws dimmed, as a disabled pop-up did, and still shows its tooltip.
+    var body: some View {
+        Button(action: showMenu) {
+            glyph("power", 13)
+                .foregroundStyle(refusal == nil ? HierarchicalShapeStyle.primary : .tertiary)
+                .padding(.leading, 3)
+                .frame(width: 21, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(refusal.map { "Can't quit \(title) — \($0)" }
+              ?? "Quit asks \(title) to close, so it can save first. Force Quit ends it immediately and unsaved work is lost. Neither is undone by Restore.")
+    }
+
+    private func showMenu() {
+        guard refusal == nil else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let title = title, count = count, action = action
+        // Each item carries its own handler (`representedObject` holds it), so
+        // the handler lives exactly as long as the menu does.
+        func item(_ label: String, _ mode: Quit.Mode) -> NSMenuItem {
+            let handler = QuitMenuItemHandler {
+                QuitMenu.confirm(title: title, count: count, mode: mode, action: action)
+            }
+            let i = NSMenuItem(title: label, action: #selector(QuitMenuItemHandler.fire), keyEquivalent: "")
+            i.target = handler
+            i.representedObject = handler
+            return i
+        }
+        menu.addItem(item("Quit \(title)…", .ask))
+        menu.addItem(item("Force Quit \(title)…", .force))
+        if let refusal {
+            menu.addItem(.separator())
+            let why = NSMenuItem(title: "Can't quit — \(refusal)", action: nil, keyEquivalent: "")
+            why.isEnabled = false
+            menu.addItem(why)
+        }
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+}
+
+@MainActor
+private final class QuitMenuItemHandler: NSObject {
+    let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
+    @objc func fire() { run() }
 }
 
 private struct CPUCell: View {

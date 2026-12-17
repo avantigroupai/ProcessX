@@ -48,17 +48,30 @@ enum SystemIntegrations {
         return nil
     }
 
-    static var diskXAppURL: URL? {
-        resolveAppURL(bundleID: diskXBundleID, fallbackPath: diskXFallbackPath)
-    }
+    /// For display. The menu's disk strip shows these on every refresh, and each
+    /// resolution is a LaunchServices lookup plus file checks — syscalls and XPC
+    /// every two seconds for an answer that changes only when an app is installed
+    /// or removed. Cached for `appURLCacheTTL`; the open actions resolve afresh.
+    static var diskXAppURL: URL? { cachedAppURL(bundleID: diskXBundleID, fallbackPath: diskXFallbackPath) }
 
-    static var asysAppURL: URL? {
-        resolveAppURL(bundleID: asysBundleID, fallbackPath: asysFallbackPath)
+    static var asysAppURL: URL? { cachedAppURL(bundleID: asysBundleID, fallbackPath: asysFallbackPath) }
+
+    static let appURLCacheTTL: TimeInterval = 30
+    private static let appURLLock = NSLock()
+    nonisolated(unsafe) private static var appURLCache: [String: (url: URL?, at: Date)] = [:]
+
+    static func cachedAppURL(bundleID: String, fallbackPath: String, now: Date = Date()) -> URL? {
+        appURLLock.lock()
+        defer { appURLLock.unlock() }
+        if let hit = appURLCache[bundleID], now.timeIntervalSince(hit.at) < appURLCacheTTL { return hit.url }
+        let url = resolveAppURL(bundleID: bundleID, fallbackPath: fallbackPath)
+        appURLCache[bundleID] = (url, now)
+        return url
     }
 
     @MainActor
     static func openDiskX() {
-        if let url = diskXAppURL {
+        if let url = resolveAppURL(bundleID: diskXBundleID, fallbackPath: diskXFallbackPath) {
             NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         } else {
             NSWorkspace.shared.open(diskXInstallURL)
@@ -67,7 +80,7 @@ enum SystemIntegrations {
 
     @MainActor
     static func openASYS() {
-        guard let url = asysAppURL else { return }
+        guard let url = resolveAppURL(bundleID: asysBundleID, fallbackPath: asysFallbackPath) else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
 

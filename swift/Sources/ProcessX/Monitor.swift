@@ -342,6 +342,12 @@ final class Monitor: ObservableObject {
     private(set) var menuOpen = false
     var uiActive: Bool { windowVisible || menuOpen }
 
+    /// Per-process GPU appears only in the main window's GPU column. The
+    /// popover shows the device figure (`gpu`), and uses per-process GPU only to
+    /// order its list when GPU is the sort, so an open menu alone does not pay
+    /// for the registry walk.
+    var needsProcessGPU: Bool { windowVisible || (menuOpen && sort == .gpu) }
+
     /// Last tick's readings, so becoming visible can publish immediately without
     /// taking a fresh sample. Re-sampling here would measure a millisecond-long
     /// interval and report nonsense percentages for it.
@@ -365,7 +371,7 @@ final class Monitor: ObservableObject {
         // Per-process GPU is only read while someone can see it. Take the
         // baseline now so the column has a real interval at the next tick
         // instead of reading 0 for one more.
-        if lastGPUSampleAt == nil {
+        if needsProcessGPU, lastGPUSampleAt == nil {
             lastGPUTimeByPID = SystemStats.gpuTimeByPID()
             lastGPUSampleAt = Date()
         }
@@ -378,6 +384,13 @@ final class Monitor: ObservableObject {
     /// largest single cost of a visible tick. Actions that free space call
     /// `refreshDiskNow()`.
     static let diskRefreshInterval: TimeInterval = 10
+    /// With only the menu open (main window hidden) the volume query, which
+    /// drives a CacheDelete getattrlist/statfs burst of ~100 syscalls, runs at
+    /// most once a minute: the menu shows free space to the GB and a health
+    /// badge, neither of which moves meaningfully in a minute. Opening the menu
+    /// after a longer gap, showing the window, or freeing space refreshes at once.
+    static let menuDiskRefreshInterval: TimeInterval = 60
+    var diskRefreshInterval: TimeInterval { windowVisible ? Self.diskRefreshInterval : Self.menuDiskRefreshInterval }
 
     private func publishForUI() {
         let now = Date()
@@ -386,7 +399,7 @@ final class Monitor: ObservableObject {
         lastMemorySample = mem
         lastMemorySampleAt = now
 
-        if let cached = cachedDisk, let lastDisk = lastDiskSampleAt, now.timeIntervalSince(lastDisk) < Self.diskRefreshInterval {
+        if let cached = cachedDisk, let lastDisk = lastDiskSampleAt, now.timeIntervalSince(lastDisk) < diskRefreshInterval {
             disk = cached
         } else {
             let freshDisk = SystemStats.disk()
@@ -526,12 +539,12 @@ final class Monitor: ObservableObject {
         // between them. The first tick after launch has no prior reading to
         // diff against, so every gpuPct is 0 until the second.
         //
-        // Only while a window or the popover is on screen. Nothing but the
-        // view reads per-process GPU — alerts, Auto-tame and caps all act on
-        // CPU — and even the slimmed registry walk is the largest single cost
-        // left in a tick. Hidden, the baseline is dropped, so the first
-        // visible tick measures a fresh interval rather than a stale one.
-        if uiActive {
+        // Only while something on screen shows it (`needsProcessGPU`). Nothing
+        // but the view reads per-process GPU — alerts, Auto-tame and caps all act
+        // on CPU — and even the slimmed registry walk is the largest single cost
+        // left in a tick. Otherwise the baseline is dropped, so the first tick
+        // that needs it measures a fresh interval rather than a stale one.
+        if needsProcessGPU {
             let gpuNow = SystemStats.gpuTimeByPID()
             let sampledAt = Date()
             if let lastAt = lastGPUSampleAt {
