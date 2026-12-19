@@ -784,13 +784,27 @@ final class Monitor: ObservableObject {
         if model.isFront(g.key) { return "it's the app you're using" }
         if g.isCritical || !g.actionable { return "it's a protected system process" }
         if let why = Policy.capGroupRefusal(g, byPID: model.byPID) { return why }
-        if capTargets(g).isEmpty {
+        let ours = alreadyCappedPIDs(for: g)
+        if capTargets(g, ours: ours).isEmpty {
             let first = g.procs.compactMap {
-                Policy.capIneligibleReason($0, myUID: myUID, selfPID: selfPID, byPID: model.byPID)
+                Policy.capIneligibleReason($0, myUID: myUID, selfPID: selfPID,
+                                           alreadyCapped: ours.contains($0.pid),
+                                           byPID: model.byPID)
             }.first
             return first ?? "nothing in it can be suspended"
         }
         return nil
+    }
+
+    /// PIDs currently duty-cycled under our cap on `g` (or held by an active ASYS
+    /// cap on `g` that `setCap` will hand off from). Their `SSTOP` status comes
+    /// from the active cap itself, not from an external debugger.
+    private func alreadyCappedPIDs(for g: ProcGroup) -> Set<pid_t> {
+        var pids = Set(caps.first(where: { $0.key == g.key })?.targets.map(\.pid) ?? [])
+        if let asys = AsysBridge.cap(named: g.name, in: asysCaps) {
+            pids.formUnion(asys.held.map(\.pid))
+        }
+        return pids
     }
 
     /// `ours` = pids this cap already holds, which are legitimately suspended right
@@ -810,9 +824,16 @@ final class Monitor: ObservableObject {
             lastMessage = "Can't cap \(g.name) — \(why)"
             return
         }
-        let targets = capTargets(g)
+        let ours = alreadyCappedPIDs(for: g)
+        let targets = capTargets(g, ours: ours)
+        if caps.first(where: { $0.key == g.key }) == nil,
+           let matching = AsysBridge.cap(named: g.name, in: asysCaps) {
+            AsysBridge.uncap(label: matching.label, held: matching.held)
+            asysCaps.removeValue(forKey: matching.label.lowercased())
+        }
         capper.set(key: g.key, name: g.name, percent: percent, targets: targets)
         caps = capper.snapshot()
+        refusalMemo.removeValue(forKey: g.key)
         lastMessage = "\(g.name) capped at \(Int(percent))% of a core "
             + "(\(targets.count) process\(targets.count == 1 ? "" : "es"), suspended and resumed in turn)"
     }
@@ -822,6 +843,7 @@ final class Monitor: ObservableObject {
     func clearCap(key: String, name: String) {
         capper.clear(key)
         caps = capper.snapshot()
+        refusalMemo.removeValue(forKey: key)
         if let matching = AsysBridge.cap(named: name, in: asysCaps) {
             AsysBridge.uncap(label: matching.label, held: matching.held)
             asysCaps.removeValue(forKey: matching.label.lowercased())
@@ -834,6 +856,7 @@ final class Monitor: ObservableObject {
     func clearAllCaps() {
         capper.clearAll()
         caps = capper.snapshot()
+        refusalMemo.removeAll(keepingCapacity: true)
         if !asysCaps.isEmpty {
             AsysBridge.uncapAll(activeCaps: Array(asysCaps.values))
         }
@@ -852,6 +875,7 @@ final class Monitor: ObservableObject {
     /// itself once the app leaves the front.
     private func reconcileCaps() {
         capper.reconcileWithDisk()
+        caps = capper.snapshot()
         asysCaps = AsysBridge.readActiveCaps()
         guard !caps.isEmpty else { return }
 

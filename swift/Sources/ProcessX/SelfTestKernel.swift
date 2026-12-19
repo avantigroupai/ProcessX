@@ -772,5 +772,254 @@ extension SelfTest {
         } catch {
             check("caps.json owner merge", false, "\(error)")
         }
+
+        // ----------------------------------------------------------- v1.2.14 QA
+        print("\n[v1.2.14 audit] intermediate-symlink scan/execute containment, active-cap update, capper identity & pipe sync")
+        do {
+            // 1. P0 DiskCleanupEngine: intermediate symlinks under home must fail closed
+            // across targetPaths(), measureDirectory(), scan(), execute(), and direct non-cache paths.
+            let auditHome = workDir.appendingPathComponent("audit-home", isDirectory: true)
+            let realCachesPnpm = auditHome.appendingPathComponent("Library/Caches.real/pnpm", isDirectory: true)
+            let realKeep = realCachesPnpm.appendingPathComponent("keep.txt")
+            let workspaceUv = auditHome.appendingPathComponent("workspace/uv", isDirectory: true)
+            let workspaceSrc = workspaceUv.appendingPathComponent("main.rs")
+            try FileManager.default.createDirectory(at: realCachesPnpm, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: workspaceUv, withIntermediateDirectories: true)
+            try Data("precious-cache-target".utf8).write(to: realKeep)
+            try Data("fn main() {}".utf8).write(to: workspaceSrc)
+            try FileManager.default.createSymbolicLink(
+                at: auditHome.appendingPathComponent("Library/Caches"),
+                withDestinationURL: auditHome.appendingPathComponent("Library/Caches.real")
+            )
+            try FileManager.default.createSymbolicLink(
+                at: auditHome.appendingPathComponent(".cache"),
+                withDestinationURL: auditHome.appendingPathComponent("workspace")
+            )
+
+            let idle = DiskCleanupEngine.detectActiveBuilds(runningProcessNames: [])
+            let nodeTargets = DiskCleanupEngine.targetPaths(for: .nodeJsCaches, home: auditHome.path, activeBuilds: idle)
+            check("targetPaths rejects intermediate symlink Library/Caches -> Caches.real",
+                  !nodeTargets.contains { $0.resolvedPath.contains("Caches.real") || $0.displayPath.contains("pnpm") },
+                  "targets=\(nodeTargets.map(\.resolvedPath))")
+            let brewTargets = DiskCleanupEngine.targetPaths(for: .homebrewDevCaches, home: auditHome.path, activeBuilds: idle)
+            check("targetPaths rejects intermediate symlink .cache -> workspace",
+                  !brewTargets.contains { $0.resolvedPath.contains("workspace") || $0.displayPath.contains("uv") },
+                  "targets=\(brewTargets.map(\.resolvedPath))")
+
+            let measuredViaMidLink = DiskCleanupEngine.measureDirectory(
+                atPath: auditHome.appendingPathComponent("Library/Caches/pnpm").path,
+                home: auditHome.path
+            )
+            check("measureDirectory refuses intermediate symlink path",
+                  measuredViaMidLink.bytes == 0 && measuredViaMidLink.files == 0,
+                  "bytes=\(measuredViaMidLink.bytes) files=\(measuredViaMidLink.files)")
+
+            final class CleanupBox: @unchecked Sendable {
+                var scan: DiskCleanupEngine.ScanResult?
+                var exec: DiskCleanupEngine.ExecutionResult?
+            }
+            let cbox = CleanupBox()
+            let csem = DispatchSemaphore(value: 0)
+            let homePath = auditHome.path
+            Task.detached {
+                let sc = await DiskCleanupEngine.scan(home: homePath)
+                let allEnabled = sc.items.map { item -> DiskCleanupEngine.ScanItem in
+                    var copy = item
+                    if copy.category != .dockerPrune { copy.isEnabled = true }
+                    return copy
+                }
+                let ex = await DiskCleanupEngine.execute(items: allEnabled, home: homePath, beforeFreeBytes: 0)
+                cbox.scan = sc
+                cbox.exec = ex
+                csem.signal()
+            }
+            csem.wait()
+            check("scan() reports 0 reclaimable bytes across intermediate-symlinked caches",
+                  (cbox.scan?.totalReclaimableBytes ?? 999) == 0,
+                  "reclaimable=\(cbox.scan?.totalReclaimableBytes ?? 999)")
+            check("execute() deletes 0 files across intermediate-symlinked caches",
+                  (cbox.exec?.deletedFiles ?? 999) == 0
+                  && FileManager.default.fileExists(atPath: realKeep.path)
+                  && FileManager.default.fileExists(atPath: workspaceSrc.path),
+                  "deleted=\(cbox.exec?.deletedFiles ?? -1) keep=\(FileManager.default.fileExists(atPath: realKeep.path)) main.rs=\(FileManager.default.fileExists(atPath: workspaceSrc.path))")
+
+            let directNonCache = DiskCleanupEngine.removeContentsSafely(atPath: workspaceUv.path, home: auditHome.path)
+            check("removeContentsSafely refuses arbitrary non-cache directory ~/workspace/uv",
+                  directNonCache.files == 0
+                  && !directNonCache.errors.isEmpty
+                  && FileManager.default.fileExists(atPath: workspaceSrc.path),
+                  "files=\(directNonCache.files) errors=\(directNonCache.errors)")
+        } catch {
+            check("disk cleanup intermediate-symlink containment", false, "\(error)")
+        }
+
+        // 2. P1 Monitor.setCap / capRefusal while active cap is in SSTOP (single & mixed hot/idle)
+        MainActor.assumeIsolated {
+            let savedCaps = CapPersistence.url
+            CapPersistence.url = workDir.appendingPathComponent("caps-update-sstop.json")
+            let fifo = workDir.appendingPathComponent("audit-idle-fifo").path
+            _ = mkfifo(fifo, 0o600)
+
+            let spawn = Process()
+            spawn.executableURL = URL(fileURLWithPath: "/bin/sh")
+            spawn.arguments = [
+                "-c",
+                "/usr/bin/yes >/dev/null 2>&1 & echo $!; /bin/dd if=/dev/zero of=/dev/null bs=65536 </dev/null >/dev/null 2>&1 & echo $!; /bin/dd if='\(fifo)' of=/dev/null </dev/null >/dev/null 2>&1 & echo $!"
+            ]
+            let pipe = Pipe()
+            spawn.standardOutput = pipe
+            var spawned: [pid_t] = []
+            defer {
+                for p in spawned { _ = kill(p, SIGCONT); _ = kill(p, SIGKILL) }
+                CapPersistence.url = savedCaps
+            }
+            do {
+                try spawn.run()
+                let out = pipe.fileHandleForReading.readDataToEndOfFile()
+                spawn.waitUntilExit()
+                spawned = String(decoding: out, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { pid_t($0) }
+                guard spawned.count == 3 else {
+                    check("spawned detached single + mixed burners", false, "got \(spawned.count)"); return
+                }
+                let yesPid = spawned[0], hotDdPid = spawned[1], idleDdPid = spawned[2]
+
+                let m = Monitor()
+                m.setWindowVisible(false)
+                Thread.sleep(forTimeInterval: 0.5)
+                m.tick()
+
+                // 2a: Single-process group (`d:yes`) capped at 5%, sampled during SSTOP, then updated to 25%.
+                if let yesKey = m.model.byPID[yesPid]?.groupKey, let yesGroup = m.model.group(for: yesKey) {
+                    m.setCap(yesGroup, percent: 5)
+                    var sampledStopped = false
+                    for _ in 0..<40 {
+                        if stopped(yesPid) {
+                            m.tick()
+                            if m.model.byPID[yesPid]?.isStopped == true { sampledStopped = true; break }
+                        }
+                        Thread.sleep(forTimeInterval: 0.03)
+                    }
+                    check("sampled single capped target during its SSTOP phase", sampledStopped)
+                    if let liveYesGroup = m.model.group(for: yesKey) {
+                        check("capRefusal stays nil for our own SSTOP'd cap",
+                              m.capRefusal(liveYesGroup) == nil,
+                              m.capRefusal(liveYesGroup) ?? "nil")
+                        m.setCap(liveYesGroup, percent: 25)
+                        check("setCap updates cap percent while target is SSTOP'd by us",
+                              m.cap(forKey: yesKey)?.percent == 25,
+                              "percent=\(m.cap(forKey: yesKey)?.percent ?? -1) msg=\(m.lastMessage ?? "")")
+                    }
+                    m.clearCap(key: yesKey, name: yesGroup.name)
+                } else {
+                    check("single burner group present", false)
+                }
+
+                // 2b: Mixed group (`d:dd`: 1 hot spinning + 1 idle FIFO-blocked) updated while hot is in SSTOP.
+                if let ddKey = m.model.byPID[hotDdPid]?.groupKey, let ddGroup = m.model.group(for: ddKey) {
+                    m.setCap(ddGroup, percent: 5)
+                    Thread.sleep(forTimeInterval: 1.3) // let hot-set converge so only hotDdPid stops
+                    var sampledMixedStop = false
+                    for _ in 0..<40 {
+                        if stopped(hotDdPid) && !stopped(idleDdPid) {
+                            m.tick()
+                            if m.model.byPID[hotDdPid]?.isStopped == true
+                                && m.model.byPID[idleDdPid]?.isStopped == false {
+                                sampledMixedStop = true
+                                break
+                            }
+                        }
+                        Thread.sleep(forTimeInterval: 0.03)
+                    }
+                    check("sampled mixed group with hot pid in SSTOP and idle pid running", sampledMixedStop)
+                    if let liveDdGroup = m.model.group(for: ddKey) {
+                        m.setCap(liveDdGroup, percent: 25)
+                        let keptPids = Set(m.cap(forKey: ddKey)?.targets.map(\.pid) ?? [])
+                        check("setCap percentage update retains hot SSTOP'd pid in mixed group",
+                              keptPids.contains(hotDdPid) && keptPids.contains(idleDdPid),
+                              "targets=\(keptPids) expected hot=\(hotDdPid), idle=\(idleDdPid)")
+                    }
+                    m.clearCap(key: ddKey, name: ddGroup.name)
+                } else {
+                    check("mixed dd group present", false)
+                }
+                Thread.sleep(forTimeInterval: 0.3)
+            } catch {
+                check("active-cap update test", false, "\(error)")
+            }
+        }
+
+        // 3. P1 Capper: populate kernel start time when omitted, reject mismatched retarget on existing pid,
+        // and scope reconcileWithDisk() to our own owner identity.
+        do {
+            let savedCaps = CapPersistence.url
+            let file = workDir.appendingPathComponent("caps-identity-audit.json")
+            CapPersistence.url = file
+            let s = sleeper("30"), otherOwner = sleeper("30")
+            try s.run(); try otherOwner.run()
+            Thread.sleep(forTimeInterval: 0.15)
+            defer {
+                _ = kill(s.processIdentifier, SIGCONT); s.terminate()
+                otherOwner.terminate()
+                CapPersistence.url = savedCaps
+            }
+            let spid = s.processIdentifier
+            let spath = executablePath(of: spid) ?? "/bin/sleep"
+            let capper = Capper()
+            capper.set(key: "audit-ident", name: "sleep", percent: 50,
+                       targets: [CapTarget(pid: spid, path: spath)]) // startedAtSec omitted (0)
+            let snap1 = capper.snapshot().first { $0.key == "audit-ident" }
+            check("admit populates kernel startedAtSec into persisted CapTarget when omitted",
+                  (snap1?.targets.first?.startedAtSec ?? 0) > 0,
+                  "startedAtSec=\(snap1?.targets.first?.startedAtSec ?? 0)")
+
+            // Retargeting existing pid with a wrong binary/start-time must NOT overwrite admitted target with unverified path.
+            capper.set(key: "audit-ident", name: "sleep", percent: 40,
+                       targets: [CapTarget(pid: spid, path: "/sbin/launchd", startedAtSec: 999, startedAtUsec: 0)])
+            let snap2 = capper.snapshot().first { $0.key == "audit-ident" }
+            check("retarget refuses mismatched identity on an already-watched pid",
+                  snap2?.targets.contains(where: { $0.path == "/sbin/launchd" }) != true,
+                  "targets=\(snap2?.targets ?? [])")
+
+            // Re-establish valid cap, then replace caps.json with ONLY another live owner's record for the same key.
+            capper.set(key: "audit-ident", name: "sleep", percent: 40, targets: [target(s)])
+            check("valid cap re-established", !capper.snapshot().isEmpty)
+            let oinfo = processBSDInfo(of: otherOwner.processIdentifier)
+            let neighbourOnly = [CapRecord(
+                key: "audit-ident", name: "sleep", percent: 40, targets: [], at: Date(),
+                ownerPid: otherOwner.processIdentifier,
+                ownerStartSec: oinfo.map { UInt64($0.pbi_start_tvsec) },
+                ownerStartUsec: oinfo.map { UInt64($0.pbi_start_tvusec) }
+            )]
+            let rawNeighbour = try JSONEncoder().encode(neighbourOnly)
+            _ = SecureIO.writeAtomically(rawNeighbour, to: file, mode: 0o600)
+            capper.reconcileWithDisk()
+            check("reconcileWithDisk drops our cap when only another owner has that key on disk",
+                  capper.snapshot().isEmpty,
+                  "remaining=\(capper.snapshot().map(\.key))")
+            capper.clearAllSync()
+        } catch {
+            check("capper identity & owner-scoped disk reconcile", false, "\(error)")
+        }
+
+        // 4. P1 SystemIntegrations.runDevScanSync: lingering background child holding pipe open respects timeout
+        // without stalling 5s+ or crashing on concurrent NSFileHandle close.
+        do {
+            let pidFile = workDir.appendingPathComponent("lingering-grandchild.pid")
+            let script = """
+            /bin/sleep 30 &
+            echo $! > '\(pidFile.path)'
+            exit 0
+            """
+            let t0 = Date()
+            let res = SystemIntegrations.runDevScanSync(executable: "/bin/sh", arguments: ["-c", script], timeoutSeconds: 0.5)
+            let elapsed = Date().timeIntervalSince(t0)
+            if let txt = try? String(contentsOf: pidFile, encoding: .utf8),
+               let gpid = pid_t(txt.trimmingCharacters(in: .whitespacesAndNewlines)), gpid > 0 {
+                _ = kill(gpid, SIGKILL)
+            }
+            check("lingering pipe-holding grandchild respects scan timeout budget (< 2.0s) without crash",
+                  res.findings.isEmpty && res.errorMessage != nil && elapsed < 2.0,
+                  "elapsed=\(String(format: "%.2f", elapsed))s err=\(res.errorMessage ?? "nil")")
+        }
     }
 }
