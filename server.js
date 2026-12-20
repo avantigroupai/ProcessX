@@ -47,6 +47,8 @@ const server = http.createServer(async (req, res) => {
       if (!takeRateToken()) return send(res, 429, { error: 'rate limited' });
       const body = await readBody(req);
       if (body.__tooLarge) return send(res, 413, { error: 'body too large' });
+      if (body.__aborted) return send(res, 400, { error: 'request aborted' });
+      if (body.__badJson) return send(res, 400, { error: 'invalid JSON body' });
       const result = await withActionLock(() => quickfast(!!body.dry));
       return send(res, 200, result);
     }
@@ -57,12 +59,17 @@ const server = http.createServer(async (req, res) => {
         if (!takeRateToken()) return send(res, 429, { error: 'rate limited' });
         const body = await readBody(req);
         if (body.__tooLarge) return send(res, 413, { error: 'body too large' });
-        if (typeof body.auto === 'boolean') config.auto = body.auto;
-        if (Number.isFinite(body.cpuThreshold) && body.cpuThreshold >= 5 && body.cpuThreshold <= 100) {
-          config.cpuThreshold = body.cpuThreshold;
-        }
-        syncAutoTimer();
-        saveState(true);
+        if (body.__aborted) return send(res, 400, { error: 'request aborted' });
+        const updated = await withActionLock(() => {
+          if (typeof body.auto === 'boolean') config.auto = body.auto;
+          if (Number.isFinite(body.cpuThreshold) && body.cpuThreshold >= 5 && body.cpuThreshold <= 100) {
+            config.cpuThreshold = body.cpuThreshold;
+          }
+          syncAutoTimer();
+          saveState(true);
+          return { auto: config.auto, cpuThreshold: config.cpuThreshold };
+        });
+        return send(res, 200, updated);
       }
       return send(res, 200, { auto: config.auto, cpuThreshold: config.cpuThreshold });
     }
@@ -72,12 +79,17 @@ const server = http.createServer(async (req, res) => {
       if (!takeRateToken()) return send(res, 429, { error: 'rate limited' });
       const body = await readBody(req);
       if (body.__tooLarge) return send(res, 413, { error: 'body too large' });
-      let pids = sanitizePids(body.pids);
-      if (body.group) {
-        const { model } = await getSnapshot(true);
-        pids = sanitizePids(pids.concat(groupPids(model, String(body.group))));
-      }
-      const result = await withActionLock(() => applyBackground(pids, { manual: true }));
+      if (body.__aborted) return send(res, 400, { error: 'request aborted' });
+      const clientPids = sanitizePids(body.pids);
+      const groupKey = body.group ? String(body.group) : null;
+      const result = await withActionLock(async () => {
+        let pids = clientPids;
+        if (groupKey) {
+          const { model } = await getSnapshot(true);
+          pids = sanitizePids(pids.concat(groupPids(model, groupKey)));
+        }
+        return applyBackground(pids, { manual: true });
+      });
       return send(res, 200, result);
     }
 
@@ -86,19 +98,23 @@ const server = http.createServer(async (req, res) => {
       if (!takeRateToken()) return send(res, 429, { error: 'rate limited' });
       const body = await readBody(req);
       if (body.__tooLarge) return send(res, 413, { error: 'body too large' });
-      let pids = sanitizePids(body.pids);
-      if (body.group) {
-        const { model } = await getSnapshot(true);
+      if (body.__aborted) return send(res, 400, { error: 'request aborted' });
+      const clientPids = sanitizePids(body.pids);
+      const groupKey = body.group ? String(body.group) : null;
+      const restoreAll = Boolean(body.all);
+      const result = await withActionLock(async () => {
         const { bgMap } = require('./lib/state');
-        pids = sanitizePids(
-          pids.concat(groupPids(model, String(body.group)).filter((pid) => bgMap.has(pid))),
-        );
-      }
-      if (body.all) {
-        const { bgMap } = require('./lib/state');
-        pids = sanitizePids([...bgMap.keys()]);
-      }
-      const result = await withActionLock(() => restorePids(pids));
+        let pids = clientPids;
+        if (groupKey) {
+          const { model } = await getSnapshot(true);
+          const inGroup = groupPids(model, groupKey).filter((pid) => bgMap.has(pid));
+          pids = [...new Set(pids.concat(inGroup))];
+        }
+        if (restoreAll) {
+          pids = [...new Set(pids.concat([...bgMap.keys()]))];
+        }
+        return restorePids(pids);
+      });
       return send(res, 200, result);
     }
 

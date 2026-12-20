@@ -657,11 +657,200 @@ async function suiteMigrate() {
   }
 }
 
+// ---- v1.2.14: Linus & Vitalik audit invariants (lock TOCTOU, conservation, abort safety, interactive shells) ----
+async function suiteAuditV1214() {
+  suite('audit', 'v1.2.14 Kernel/Conservation Audit (TOCTOU, Restore-All cap, aborted QuickFast, lstart norm, shells)');
+  const actions = require(path.join(ROOT, 'lib', 'actions.js'));
+  const myUid = process.getuid();
+
+  // 1. Interactive session binaries (shells, terminals, terminal helpers) must not be eligible for throttling.
+  for (const comm of [
+    '/bin/zsh', '-zsh', '/opt/homebrew/bin/tmux',
+    '/Applications/iTerm.app/Contents/MacOS/iTerm2',
+    '/Applications/Ghostty.app/Contents/MacOS/Ghostty',
+    '/Applications/iTerm.app/Contents/MacOS/iTermServer-3.7.7',
+    '/Applications/Orca Agents.app/Contents/MacOS/orca-terminal-host',
+  ]) {
+    check(actions.actionEligible({ pid: 88888, comm, uid: myUid }, { manual: false }) !== null,
+      `automatic throttle skips interactive session binary: ${path.basename(comm)}`);
+    check(actions.actionEligible({ pid: 88888, comm, uid: myUid }, { manual: true }) !== null,
+      `manual throttle refuses interactive session binary: ${path.basename(comm)}`);
+  }
+
+  // 2. Malformed or mid-stream aborted POST /api/quickfast must NEVER default dry=false and mutate processes.
+  try {
+    const badQf = await req('POST', '/api/quickfast', { headers: sameOrigin, body: '{"dry": tru' });
+    check(badQf.status === 400 && !badQf.json?.applied,
+      'malformed JSON on POST /api/quickfast returns 400 without mutating',
+      `status=${badQf.status} body=${badQf.text}`);
+
+    if (os.platform() === 'darwin') {
+      const claudeSim = spawn('node', ['-e', '/* claude */ const t=Date.now();while(Date.now()-t<30000){Math.sqrt(Math.random())}'], { stdio: 'ignore' });
+      try {
+        await sleep(700);
+        await new Promise((resolve) => {
+          const rawReq = http.request({
+            host: '127.0.0.1',
+            port: PORT,
+            path: '/api/quickfast',
+            method: 'POST',
+            headers: { ...sameOrigin, 'Content-Length': '12' },
+          });
+          rawReq.on('error', () => resolve());
+          rawReq.write('{"dry":');
+          setTimeout(() => { rawReq.destroy(); resolve(); }, 40);
+        });
+        await sleep(400);
+        const snapAfterAbort = await req('GET', '/api/snapshot?f=1');
+        check(!(snapAfterAbort.json?.slowed || []).some((s) => s.pid === claudeSim.pid),
+          'aborted mid-stream POST /api/quickfast never throttles live processes',
+          JSON.stringify(snapAfterAbort.json?.slowed));
+      } finally {
+        try { claudeSim.kill('SIGKILL'); } catch { /* gone */ }
+      }
+
+      // 2b. Blank or non-object JSON bodies are malformed too: must 400, not default dry=false.
+      const claudeSim2 = spawn('node', ['-e', '/* claude */ const t=Date.now();while(Date.now()-t<30000){Math.sqrt(Math.random())}'], { stdio: 'ignore' });
+      try {
+        await req('POST', '/api/config', { headers: sameOrigin, body: { cpuThreshold: 100 } });
+        await sleep(900);
+        for (const rawBody of ['', '   ', 'null', '[]', '"x"']) {
+          const r = await new Promise((resolve, reject) => {
+            const rawReq = http.request({
+              host: '127.0.0.1',
+              port: PORT,
+              path: '/api/quickfast',
+              method: 'POST',
+              headers: { ...sameOrigin, 'Content-Length': String(Buffer.byteLength(rawBody)) },
+            }, (res) => {
+              let b = '';
+              res.on('data', (c) => (b += c));
+              res.on('end', () => resolve({ status: res.statusCode, text: b }));
+            });
+            rawReq.on('error', reject);
+            if (rawBody) rawReq.write(rawBody);
+            rawReq.end();
+          });
+          check(r.status === 400 && !/"applied":\[\{/.test(r.text),
+            `blank/non-object body ${JSON.stringify(rawBody)} on /api/quickfast returns 400 without mutating`,
+            `status=${r.status} body=${r.text}`);
+        }
+        const snapAfterBad = await req('GET', '/api/snapshot?f=1');
+        check(!(snapAfterBad.json?.slowed || []).some((s) => s.pid === claudeSim2.pid),
+          'blank/non-object bodies never throttle the sacrificial process',
+          JSON.stringify(snapAfterBad.json?.slowed));
+      } finally {
+        await req('POST', '/api/restore', { headers: sameOrigin, body: { all: true } }).catch(() => {});
+        try { claudeSim2.kill('SIGKILL'); } catch { /* gone */ }
+      }
+    }
+  } finally {
+    // Clean up in case a broken server mutated real processes during RED testing
+    for (let i = 0; i < 3; i++) {
+      const r = await req('POST', '/api/restore', { headers: sameOrigin, body: { all: true } }).catch(() => null);
+      if (!r?.json?.restored?.length) break;
+    }
+  }
+
+  // 3. Pipelined deprioritize -> restore({ all: true }) lock-boundary TOCTOU:
+  // restore({ all: true }) queued after deprioritize must snapshot bgMap INSIDE withActionLock, not before.
+  if (os.platform() === 'darwin') {
+    const victim = spawn('node', ['-e', 'setTimeout(()=>{},60000)'], { stdio: 'ignore' });
+    const pid = victim.pid;
+    try {
+      await sleep(600);
+      // Warm snapshot cache disabled via ?f=1 wait so deprioritize spends ~100ms in getSnapshot/liveIdentity
+      await sleep(400);
+      const pSlow = req('POST', '/api/deprioritize', { headers: sameOrigin, body: { pids: [pid] } });
+      await sleep(15);
+      const pRestoreAll = req('POST', '/api/restore', { headers: sameOrigin, body: { all: true } });
+      const [rSlow, rRest] = await Promise.all([pSlow, pRestoreAll]);
+      check((rSlow.json?.applied || []).some((a) => a.pid === pid), 'pipelined slow applied first', JSON.stringify(rSlow.json));
+      check((rRest.json?.restored || []).some((a) => a.pid === pid),
+        'pipelined restore({all:true}) sees pid added by preceding in-flight deprioritize',
+        JSON.stringify(rRest.json));
+      const snap = await req('GET', '/api/snapshot?f=1');
+      check(!(snap.json?.slowed || []).some((s) => s.pid === pid),
+        'no process left stranded in slowed[] after pipelined restore({all:true})');
+    } finally {
+      await run('/usr/sbin/taskpolicy', ['-B', '-p', String(pid)]);
+      try { victim.kill('SIGKILL'); } catch { /* gone */ }
+    }
+  }
+
+  // 4. Conservation: whitespace-padded lstart in persisted state must NOT drop live throttled pid on snapshot/restore.
+  if (os.platform() === 'darwin') {
+    const victim = spawn('node', ['-e', 'setTimeout(()=>{},60000)'], { stdio: 'ignore' });
+    const pid = victim.pid;
+    try {
+      await sleep(600);
+      const slow = await req('POST', '/api/deprioritize', { headers: sameOrigin, body: { pids: [pid] } });
+      if (check((slow.json?.applied || []).some((a) => a.pid === pid), 'conservation victim throttled')) {
+        await restartServer(() => {
+          const st = JSON.parse(fs.readFileSync(STATE, 'utf8'));
+          for (const b of st.bg || []) {
+            if (b.pid === pid && b.lstart) {
+              // Double-space before day/time, as raw C-locale ctime/ps emits for single-digit days
+              b.lstart = b.lstart.replace(' ', '  ');
+            }
+          }
+          fs.writeFileSync(STATE, JSON.stringify(st), { mode: 0o600 });
+        });
+        const snap = await req('GET', '/api/snapshot?f=1');
+        check((snap.json?.slowed || []).some((s) => s.pid === pid),
+          'snapshot retains throttled process when persisted lstart has extra whitespace',
+          JSON.stringify(snap.json?.slowed));
+        const rest = await req('POST', '/api/restore', { headers: sameOrigin, body: { pids: [pid] } });
+        check((rest.json?.restored || []).some((r) => r.pid === pid),
+          'restore succeeds when persisted lstart has extra whitespace',
+          JSON.stringify(rest.json));
+      }
+    } finally {
+      await run('/usr/sbin/taskpolicy', ['-B', '-p', String(pid)]);
+      try { victim.kill('SIGKILL'); } catch { /* gone */ }
+    }
+  }
+
+  // 5. Conservation: restore({ all: true }) must drain all > MAX_PIDS (200) live entries in bgMap rather than truncating at 200.
+  if (os.platform() === 'darwin') {
+    const sleepers = Array.from({ length: 204 }, () => spawn('/bin/sleep', ['25'], { stdio: 'ignore' }));
+    try {
+      await sleep(300);
+      const psAll = await run('/bin/ps', ['-axwwo', 'pid=,lstart=,comm='],);
+      const byPid = new Map();
+      for (const line of psAll.out.split('\n')) {
+        const m = line.trim().match(/^(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d\d:\d\d:\d\d\s+\d{4})\s+(.+)$/);
+        if (m) byPid.set(+m[1], { lstart: m[2].replace(/\s+/g, ' '), comm: m[3].trim() });
+      }
+      const liveBg = sleepers
+        .map((s) => ({ pid: s.pid, meta: byPid.get(s.pid) }))
+        .filter((x) => x.pid && x.meta)
+        .map((x) => ({
+          pid: x.pid,
+          comm: x.meta.comm,
+          lstart: x.meta.lstart,
+          name: 'sleep',
+          ts: Date.now(),
+          origin: 'quickfast',
+        }));
+      check(liveBg.length > 200, 'spawned >200 live sacrificial sleepers for MAX_PIDS conservation check', `n=${liveBg.length}`);
+      await restartServer(() => {
+        fs.writeFileSync(STATE, JSON.stringify({ bg: liveBg, config: { auto: false, cpuThreshold: 25 } }), { mode: 0o600 });
+      });
+      await req('POST', '/api/restore', { headers: sameOrigin, body: { all: true } });
+      const afterAll = JSON.parse(fs.readFileSync(STATE, 'utf8'));
+      eq((afterAll.bg || []).length, 0, 'restore({all:true}) clears all >200 live records without MAX_PIDS=200 truncation');
+    } finally {
+      for (const s of sleepers) { try { s.kill('SIGKILL'); } catch { /* gone */ } }
+    }
+  }
+}
+
 const SUITES = [
   ['smoke', suiteSmoke], ['sec-csrf', suiteCsrf], ['sec-rebind', suiteRebind],
   ['sec-static', suiteTraversal], ['fuzz', suiteFuzz], ['perf', suitePerf],
   ['e2e', suiteE2E], ['ident', suiteIdentity], ['migrate', suiteMigrate],
-  ['unit', suiteUnit], ['a11y-contrast', suiteContrast],
+  ['unit', suiteUnit], ['audit', suiteAuditV1214], ['a11y-contrast', suiteContrast],
   ['static', suiteStatic],
 ];
 
