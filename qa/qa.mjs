@@ -708,6 +708,41 @@ async function suiteAuditV1214() {
       } finally {
         try { claudeSim.kill('SIGKILL'); } catch { /* gone */ }
       }
+
+      // 2b. Blank or non-object JSON bodies are malformed too: must 400, not default dry=false.
+      const claudeSim2 = spawn('node', ['-e', '/* claude */ const t=Date.now();while(Date.now()-t<30000){Math.sqrt(Math.random())}'], { stdio: 'ignore' });
+      try {
+        await req('POST', '/api/config', { headers: sameOrigin, body: { cpuThreshold: 100 } });
+        await sleep(900);
+        for (const rawBody of ['', '   ', 'null', '[]', '"x"']) {
+          const r = await new Promise((resolve, reject) => {
+            const rawReq = http.request({
+              host: '127.0.0.1',
+              port: PORT,
+              path: '/api/quickfast',
+              method: 'POST',
+              headers: { ...sameOrigin, 'Content-Length': String(Buffer.byteLength(rawBody)) },
+            }, (res) => {
+              let b = '';
+              res.on('data', (c) => (b += c));
+              res.on('end', () => resolve({ status: res.statusCode, text: b }));
+            });
+            rawReq.on('error', reject);
+            if (rawBody) rawReq.write(rawBody);
+            rawReq.end();
+          });
+          check(r.status === 400 && !/"applied":\[\{/.test(r.text),
+            `blank/non-object body ${JSON.stringify(rawBody)} on /api/quickfast returns 400 without mutating`,
+            `status=${r.status} body=${r.text}`);
+        }
+        const snapAfterBad = await req('GET', '/api/snapshot?f=1');
+        check(!(snapAfterBad.json?.slowed || []).some((s) => s.pid === claudeSim2.pid),
+          'blank/non-object bodies never throttle the sacrificial process',
+          JSON.stringify(snapAfterBad.json?.slowed));
+      } finally {
+        await req('POST', '/api/restore', { headers: sameOrigin, body: { all: true } }).catch(() => {});
+        try { claudeSim2.kill('SIGKILL'); } catch { /* gone */ }
+      }
     }
   } finally {
     // Clean up in case a broken server mutated real processes during RED testing
