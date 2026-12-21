@@ -2,6 +2,7 @@ import Combine
 import Darwin
 import Foundation
 import Security
+import SwiftUI
 
 /// `ProcessX --selftest` — exercises the real syscall stack headlessly:
 /// libproc sampling, the grouping heuristics, the media guard, and an actual
@@ -1124,8 +1125,90 @@ enum SelfTest {
             Thread.sleep(forTimeInterval: 0.6)
             m.tick()
             check("a tick with the menu open redraws", notified > 0, "\(notified) notifications")
+
+            // 1.2.13: per-process GPU is a main-window column. The menu shows the
+            // device figure, so on its own it must not pay for the registry walk —
+            // unless its list is ordered by GPU, which needs the per-process numbers.
+            check("an open menu alone skips the per-process GPU walk", !m.needsProcessGPU)
+            Thread.sleep(forTimeInterval: 0.6)
+            let g0 = ownCalls()
+            m.tick()
+            let g1 = ownCalls()
+            check("a menu-open tick makes few Mach calls (no per-pid GPU walk)", g1.mach - g0.mach <= 400,
+                  "\(g1.mach - g0.mach) mach")
+            let sortWas = m.sort
+            m.sort = .gpu
+            check("…but walks it when the menu's list is sorted by GPU", m.needsProcessGPU)
+            m.sort = sortWas
+            m.setWindowVisible(true)
+            check("…and whenever the main window is visible", m.needsProcessGPU)
+            check("the main window refreshes free space every 10 s", m.diskRefreshInterval == 10)
+            m.setWindowVisible(false)
+            check("the menu alone re-queries the volume at most once a minute", m.diskRefreshInterval == 60)
+
             m.setMenuOpen(false)
             check("closing the menu deactivates again", !m.uiActive)
+        }
+
+        print("\n[menu layout] popover row headers are laid out at a measured, fixed height")
+        MainActor.assumeIsolated {
+            // The popover lays every row header out at the height measured from a
+            // template row of the same kind (`MenuRowHeights`), without measuring
+            // the row itself. That is only right if a header's natural height does
+            // not depend on what it shows. Check it against every real row on this
+            // machine and against names chosen to stress line height.
+            let m = Monitor()
+            m.tick()
+            Thread.sleep(forTimeInterval: 0.6)
+            m.tick()
+            @MainActor func natural(_ g: ProcGroup) -> CGFloat {
+                NSHostingView(rootView: GroupRow(group: g, monitor: m).frame(width: 884)).fittingSize.height
+            }
+            let tall = natural(MenuRowHeights.sample(protected: false))
+            let short = natural(MenuRowHeights.sample(protected: true))
+            check("the templates measure real heights", tall > 20 && short > 20,
+                  "actionable \(tall) pt, protected \(short) pt")
+
+            var groups = Array(m.visibleGroups.prefix(40))
+            let p = ProcSample(pid: 0, ppid: 0, uid: 0, name: "", path: "", rss: 0, priority: 0, cpuPct: 0)
+            for (name, n, critical, ours) in [("x", 1, false, 0), ("微信 WeChat 中文", 3, false, 3),
+                                              ("Ägypten Ångström ÿ", 1, true, 0), ("🎵 Music ♫", 2, false, 1),
+                                              (String(repeating: "Long Helper Name ", count: 8), 12, false, 12),
+                                              ("ไทย ภาษา", 1, false, 0), ("عربى", 1, true, 0)] {
+                groups.append(ProcGroup(key: "\u{1}selftest-\(name)", name: name, kind: .app,
+                                        procs: Array(repeating: p, count: n), isSystem: false,
+                                        isCritical: critical, throttledByUs: ours))
+            }
+            var off: [String] = []
+            for g in groups {
+                let want = MenuRowHeights.isProtected(g) ? short : tall
+                let h = natural(g)
+                if abs(h - want) > 0.5 { off.append("\(g.name.prefix(24)): \(h) pt vs \(want) pt") }
+            }
+            check("every row header is exactly as tall as its kind's template",
+                  off.isEmpty, off.isEmpty ? "\(groups.count) rows" : off.joined(separator: "; "))
+
+            // The popover's quit control builds its menu on click. A per-row
+            // `Menu` is a live NSPopUpButton, and the lazy list re-created them
+            // as rows re-sorted — the largest single cost of an open menu.
+            let host = NSHostingView(rootView: MenuContent(monitor: m))
+            let win = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize),
+                               styleMask: [.borderless], backing: .buffered, defer: false)
+            win.isReleasedWhenClosed = false
+            win.contentView = host
+            win.orderFrontRegardless()
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0))
+            @MainActor func count(_ v: NSView) -> (popups: Int, all: Int) {
+                v.subviews.reduce((v is NSPopUpButton ? 1 : 0, 1)) { acc, s in
+                    let c = count(s); return (acc.0 + c.popups, acc.1 + c.all)
+                }
+            }
+            let views = count(host)
+            check("the open popover holds no per-row pop-up buttons",
+                  views.popups == 0 && m.visibleGroups.count > 3,
+                  "\(views.popups) NSPopUpButton in \(views.all) views, \(m.visibleGroups.count) rows")
+            win.orderOut(nil)
+            m.setMenuOpen(false)
         }
 
         print("\n[order freeze] rows must not move out from under a click")

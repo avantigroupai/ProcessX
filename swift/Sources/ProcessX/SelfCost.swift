@@ -47,6 +47,8 @@ enum SelfCost {
         let wakeupsPerSec: Double
         /// false = measured and printed, never counted as a failure.
         var gated = true
+        /// true = run only when named with `--only`.
+        var onDemand = false
     }
 
     /// The policy ceiling. Nothing ProcessX does may exceed this.
@@ -66,6 +68,12 @@ enum SelfCost {
         Scenario(name: "popover-raster", summary: "info only — full ImageRenderer CPU raster of MenuContent per publish (pessimistic bound)",
                  hot: 0, idle: 0, capPercent: 0, cpuBudget: policyCeiling,
                  unixPerProc: 0.6, unixConst: 60, machPerSec: 1_500, wakeupsPerSec: 4.0, gated: false),
+        // Diagnostic: everything an open menu makes the model do (2 s full walk,
+        // per-process GPU, memory and disk for the tiles, publishing), with no view
+        // attached. `popover` minus this is what the SwiftUI menu itself costs.
+        Scenario(name: "popover-model", summary: "info only — the menu-open model work with no view attached",
+                 hot: 0, idle: 0, capPercent: 0, cpuBudget: policyCeiling,
+                 unixPerProc: 0.6, unixConst: 60, machPerSec: 1_500, wakeupsPerSec: 4.0, gated: false, onDemand: true),
         Scenario(name: "cap90", summary: "hard cap 25% on a 90-process group (6 spinning, 84 idle), UI hidden",
                  hot: 6, idle: 84, capPercent: 25, cpuBudget: 1.5,
                  unixPerProc: 0.6, unixConst: 700, machPerSec: 200, wakeupsPerSec: 14.0),
@@ -160,7 +168,7 @@ enum SelfCost {
 
         var failures: [String] = []
         var results: [Result] = []
-        for s in scenarios where only == nil || only == s.name {
+        for s in scenarios where (only == nil && !s.onDemand) || only == s.name {
             print("[\(s.name)] \(s.summary)")
             var runs: [Result] = []
             var r = runChildProcess(exe: exe, scenario: s.name, seconds: seconds)
@@ -328,6 +336,12 @@ enum SelfCost {
             // A real window, on screen, drawn by AppKit and composited by the
             // window server — the same hosting the MenuBarExtra popover uses.
             // MenuContent's onAppear marks the menu open, exactly as in the app.
+            // The main window is closed, as it is whenever only the menu is up
+            // (WindowVisibilityReporter clears the flag). Monitor starts with
+            // it set — the real app opens its window at launch — and before
+            // 1.2.13 this regime left it so, charging the menu for window-only
+            // work (per-pid GPU walk, 10 s volume query).
+            m.setWindowVisible(false)
             NSApplication.shared.setActivationPolicy(.accessory)
             let host = NSHostingView(rootView: MenuContent(monitor: m))
             let size = host.fittingSize
@@ -340,6 +354,9 @@ enum SelfCost {
             win.contentView = host
             win.orderFrontRegardless()
             keep.append(win)
+        } else if s.name == "popover-model" {
+            m.setWindowVisible(false)
+            m.setMenuOpen(true)
         } else if s.name == "popover-raster" {
             // The window flag, not the menu flag: MenuContent's own onAppear and
             // onDisappear drive `menuOpen`, and ImageRenderer may fire them.

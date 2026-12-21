@@ -337,6 +337,44 @@ enum DiskCleanupEngine {
 
     // MARK: - Target Catalog
 
+    /// Exact canonical relative paths under `home` that Emergency Cleanup may ever scan or unlink.
+    private static let allowedCleanupRelatives: Set<String> = [
+        ".cargo/registry/cache",
+        ".cargo/git/db",
+        ".cargo/shared-target/debug/incremental",
+        ".npm/_cacache",
+        ".npm/_npx",
+        "Library/Caches/pnpm",
+        "Library/Caches/Yarn",
+        "Library/Caches/bun",
+        "Library/Developer/Xcode/DerivedData",
+        "Library/Developer/CoreSimulator/Caches",
+        "Library/Caches/Homebrew",
+        "Library/Caches/pip",
+        ".cache/uv",
+        ".cache/puppeteer",
+        "Library/Caches/ms-playwright",
+    ]
+
+    /// True when any existing component of `relative` under `homePath` is a symlink
+    /// (or cannot be inspected cleanly). Non-existent trailing components return false
+    /// so dry-run target catalogs still list uncreated cache paths without following links.
+    private static func hasSymlinkUnderHome(homePath: String, relative: String) -> Bool {
+        var cur = homePath
+        for part in relative.split(separator: "/") {
+            cur = (cur as NSString).appendingPathComponent(String(part))
+            var st = stat()
+            if lstat(cur, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK { return true }
+            } else if errno == ENOENT {
+                break
+            } else {
+                return true
+            }
+        }
+        return false
+    }
+
     static func targetPaths(
         for category: Category,
         home: String = NSHomeDirectory(),
@@ -378,13 +416,13 @@ enum DiskCleanupEngine {
             candidates = []
         }
 
-        let base = URL(fileURLWithPath: (home as NSString).standardizingPath)
+        let basePath = lexicalPath(home)
         return candidates.compactMap { item in
-            let full = base.appendingPathComponent(item.rel).path
-            guard !isSymlink(full) else { return nil }
-            let resolved = URL(fileURLWithPath: full).resolvingSymlinksInPath().path
-            guard isPathAllowed(resolved, home: home) else { return nil }
-            return TargetPath(displayPath: item.display, resolvedPath: resolved, isIncrementalRust: item.isIncrementalRust)
+            guard allowedCleanupRelatives.contains(item.rel) else { return nil }
+            guard !hasSymlinkUnderHome(homePath: basePath, relative: item.rel) else { return nil }
+            let full = (basePath as NSString).appendingPathComponent(item.rel)
+            guard isPathAllowed(full, home: basePath, followSymlinks: false) else { return nil }
+            return TargetPath(displayPath: item.display, resolvedPath: full, isIncrementalRust: item.isIncrementalRust)
         }
     }
 
@@ -520,8 +558,10 @@ enum DiskCleanupEngine {
 
                 if item.category == .nodeJsCaches && item.pnpmStoreExists,
                    let pnpm = findExecutable(named: "pnpm") {
-                    let pnpmStorePath = URL(fileURLWithPath: home).appendingPathComponent("Library/pnpm/store").path
-                    if !isSymlink(pnpmStorePath) && isPathAllowed(pnpmStorePath, home: home),
+                    let baseHome = lexicalPath(home)
+                    let pnpmStorePath = (baseHome as NSString).appendingPathComponent("Library/pnpm/store")
+                    if !hasSymlinkUnderHome(homePath: baseHome, relative: "Library/pnpm/store")
+                        && isPathAllowed(pnpmStorePath, home: baseHome, followSymlinks: false),
                        let work = makePrivateWorkDirectory() {
                         defer { try? FileManager.default.removeItem(at: work) }
                         _ = runCommand(
@@ -552,28 +592,55 @@ enum DiskCleanupEngine {
     }
 
     static func measureDirectory(atPath path: String, home: String = NSHomeDirectory()) -> (bytes: UInt64, files: Int) {
-        guard !isSymlink(path), isPathAllowed(path, home: home) else { return (0, 0) }
-        let fm = FileManager.default
-        let rootURL = URL(fileURLWithPath: path)
-        guard let enumerator = fm.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey],
-            options: [.skipsPackageDescendants]
-        ) else {
+        guard !isSymlink(path), isPathAllowed(path, home: home, followSymlinks: false) else { return (0, 0) }
+        let dirFD = openCleanupRoot(dirPath: path, home: home)
+        guard dirFD >= 0 else { return (0, 0) }
+        defer { Darwin.close(dirFD) }
+
+        var rootStat = stat()
+        guard fstat(dirFD, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else { return (0, 0) }
+        return measureTree(dirFD: dirFD, logicalPath: path, home: home, rootDev: rootStat.st_dev, depth: 0)
+    }
+
+    private static func measureTree(
+        dirFD: Int32,
+        logicalPath: String,
+        home: String,
+        rootDev: dev_t,
+        depth: Int
+    ) -> (bytes: UInt64, files: Int) {
+        guard depth <= 128 else { return (0, 0) }
+        let listFD = Darwin.dup(dirFD)
+        guard listFD >= 0 else { return (0, 0) }
+        guard let dirp = fdopendir(listFD) else {
+            Darwin.close(listFD)
             return (0, 0)
         }
+        defer { closedir(dirp) }
 
         var bytes: UInt64 = 0
         var files = 0
-        for case let url as URL in enumerator {
-            guard isPathAllowed(url.path, home: home) else { continue }
-            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]) else {
-                continue
-            }
-            if vals.isSymbolicLink == true { continue }
-            if vals.isRegularFile == true {
-                let sz = vals.totalFileAllocatedSize ?? vals.fileSize ?? 0
-                bytes += UInt64(max(0, sz))
+        while let ent = readdir(dirp) {
+            guard let name = direntName(ent), name != ".", name != ".." else { continue }
+            let childLogical = (logicalPath as NSString).appendingPathComponent(name)
+            var st = stat()
+            guard name.withCString({ fstatat(dirFD, $0, &st, AT_SYMLINK_NOFOLLOW) }) == 0 else { continue }
+            let kind = st.st_mode & S_IFMT
+            if kind == S_IFLNK || st.st_dev != rootDev { continue }
+            guard isPathAllowed(childLogical, home: home, followSymlinks: false) else { continue }
+            if kind == S_IFDIR {
+                let childFD = name.withCString {
+                    openat(dirFD, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                }
+                guard childFD >= 0 else { continue }
+                let sub = measureTree(dirFD: childFD, logicalPath: childLogical, home: home,
+                                      rootDev: rootDev, depth: depth + 1)
+                Darwin.close(childFD)
+                bytes += sub.bytes
+                files += sub.files
+            } else if kind == S_IFREG {
+                let alloc = st.st_blocks > 0 ? UInt64(st.st_blocks) * 512 : UInt64(max(0, st.st_size))
+                bytes += alloc
                 files += 1
             }
         }
@@ -591,17 +658,27 @@ enum DiskCleanupEngine {
     /// `Library/Caches/…` with `O_NOFOLLOW_ANY`.
     private static let oNoFollowAny: Int32 = 0x20000000
 
-    /// Directory fd for a cleanup root. -1 when any component under `home` is a
-    /// symlink or the path is not lexically inside `home`.
+    /// Directory fd for an allowlisted cleanup root. -1 when any component under
+    /// `home` is a symlink, `dirPath` is not lexically inside `home`, or the
+    /// relative path is not one of the canonical cleanup cache roots.
     private static func openCleanupRoot(dirPath: String, home: String) -> Int32 {
-        let homePath = (home as NSString).standardizingPath
-        let full = (dirPath as NSString).standardizingPath
-        let prefix = homePath.hasSuffix("/") ? homePath : homePath + "/"
-        guard full.hasPrefix(prefix) else { return -1 }
-        let relative = String(full.dropFirst(prefix.count))
+        let lexHome = lexicalPath(home)
+        let lexFull = lexicalPath(dirPath)
+        let lexPrefix = lexHome == "/" ? "/" : lexHome + "/"
+        let relative: String
+        if lexFull.hasPrefix(lexPrefix) {
+            relative = String(lexFull.dropFirst(lexPrefix.count))
+        } else {
+            let canonHome = URL(fileURLWithPath: lexHome).resolvingSymlinksInPath().path
+            let canonPrefix = canonHome == "/" ? "/" : canonHome + "/"
+            guard lexFull.hasPrefix(canonPrefix) else { return -1 }
+            relative = String(lexFull.dropFirst(canonPrefix.count))
+        }
         let parts = relative.split(separator: "/").map(String.init)
-        guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return -1 }
-        let homeFD = Darwin.open(homePath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard !parts.isEmpty,
+              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+              allowedCleanupRelatives.contains(relative) else { return -1 }
+        let homeFD = Darwin.open(lexHome, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard homeFD >= 0 else { return -1 }
         defer { Darwin.close(homeFD) }
         // `O_NOFOLLOW | O_NOFOLLOW_ANY` is EINVAL. `O_NOFOLLOW_ANY` already
@@ -612,19 +689,19 @@ enum DiskCleanupEngine {
     }
 
     /// Delete the children of `dirPath` using only the directory fd from
-    /// `openat(home, relative, O_DIRECTORY | O_NOFOLLOW | O_NOFOLLOW_ANY)`.
+    /// `openat(home, relative, O_DIRECTORY | O_NOFOLLOW_ANY)`.
     /// Listing goes through `fdopendir` on a dup of that fd. Descendants are
     /// opened with `openat(..., O_NOFOLLOW)` and removed with `unlinkat`. A
     /// symlink swapped onto `dirPath` after the open cannot retarget the walk,
     /// symlinks are not followed, and a child whose `st_dev` differs from the
     /// cache root is left in place.
     static func removeContentsSafely(atPath dirPath: String, home: String) -> (bytes: UInt64, files: Int, errors: [String]) {
-        guard !isSymlink(dirPath), isPathAllowed(dirPath, home: home) else {
+        guard !isSymlink(dirPath), isPathAllowed(dirPath, home: home, followSymlinks: false) else {
             return (0, 0, ["Blocked unsafe path: \(dirPath)"])
         }
         let dirFD = openCleanupRoot(dirPath: dirPath, home: home)
         guard dirFD >= 0 else {
-            return (0, 0, ["Blocked symlink or non-directory: \(dirPath)"])
+            return (0, 0, ["Blocked symlink, non-cache root, or non-directory: \(dirPath)"])
         }
         defer { Darwin.close(dirFD) }
 

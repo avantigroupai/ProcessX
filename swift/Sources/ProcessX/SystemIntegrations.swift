@@ -48,17 +48,30 @@ enum SystemIntegrations {
         return nil
     }
 
-    static var diskXAppURL: URL? {
-        resolveAppURL(bundleID: diskXBundleID, fallbackPath: diskXFallbackPath)
-    }
+    /// For display. The menu's disk strip shows these on every refresh, and each
+    /// resolution is a LaunchServices lookup plus file checks — syscalls and XPC
+    /// every two seconds for an answer that changes only when an app is installed
+    /// or removed. Cached for `appURLCacheTTL`; the open actions resolve afresh.
+    static var diskXAppURL: URL? { cachedAppURL(bundleID: diskXBundleID, fallbackPath: diskXFallbackPath) }
 
-    static var asysAppURL: URL? {
-        resolveAppURL(bundleID: asysBundleID, fallbackPath: asysFallbackPath)
+    static var asysAppURL: URL? { cachedAppURL(bundleID: asysBundleID, fallbackPath: asysFallbackPath) }
+
+    static let appURLCacheTTL: TimeInterval = 30
+    private static let appURLLock = NSLock()
+    nonisolated(unsafe) private static var appURLCache: [String: (url: URL?, at: Date)] = [:]
+
+    static func cachedAppURL(bundleID: String, fallbackPath: String, now: Date = Date()) -> URL? {
+        appURLLock.lock()
+        defer { appURLLock.unlock() }
+        if let hit = appURLCache[bundleID], now.timeIntervalSince(hit.at) < appURLCacheTTL { return hit.url }
+        let url = resolveAppURL(bundleID: bundleID, fallbackPath: fallbackPath)
+        appURLCache[bundleID] = (url, now)
+        return url
     }
 
     @MainActor
     static func openDiskX() {
-        if let url = diskXAppURL {
+        if let url = resolveAppURL(bundleID: diskXBundleID, fallbackPath: diskXFallbackPath) {
             NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         } else {
             NSWorkspace.shared.open(diskXInstallURL)
@@ -67,7 +80,7 @@ enum SystemIntegrations {
 
     @MainActor
     static func openASYS() {
-        guard let url = asysAppURL else { return }
+        guard let url = resolveAppURL(bundleID: asysBundleID, fallbackPath: asysFallbackPath) else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
 
@@ -173,8 +186,9 @@ enum SystemIntegrations {
             }
         }
 
+        let deadline = Date().addingTimeInterval(max(0.05, timeoutSeconds))
         let handles = [outHandle, errHandle]
-        if !gate.wait(timeout: .now() + timeoutSeconds) {
+        if !gate.wait(timeout: .now() + max(0.05, deadline.timeIntervalSinceNow)) {
             stopScanProcess(proc, handles: handles, drained: drained)
             return AsysScanOutput(findings: [], elapsedSecs: timeoutSeconds,
                                  errorMessage: "asys dev-scan timed out after \(Int(timeoutSeconds))s.")
@@ -185,47 +199,51 @@ enum SystemIntegrations {
                                  errorMessage: "asys dev-scan output exceeded 8 MiB.")
         }
         // A grandchild that inherited the pipe can hold it open past the exit;
-        // don't hang on it forever. Closing our read ends unblocks the drainers.
-        if drained.wait(timeout: .now() + 5) == .timedOut {
+        // honour the caller's remaining timeout budget (capped at 5s) rather than
+        // stalling past `timeoutSeconds`. Closing our read ends unblocks drainers.
+        let drainBudget = max(0.05, min(5.0, deadline.timeIntervalSinceNow))
+        if drained.wait(timeout: .now() + drainBudget) == .timedOut {
             stopScanProcess(proc, handles: handles, drained: drained)
             return AsysScanOutput(findings: [], elapsedSecs: 0, errorMessage: "asys dev-scan output did not close.")
         }
-        if out.truncated || err.truncated {
+        let outSnap = out.snapshot()
+        let errSnap = err.snapshot()
+        if outSnap.truncated || errSnap.truncated {
             return AsysScanOutput(findings: [], elapsedSecs: 0,
                                  errorMessage: "asys dev-scan output exceeded 8 MiB.")
         }
 
-        if let parsed = parseAsysDevScanJSON(out.data) {
+        if let parsed = parseAsysDevScanJSON(outSnap.data) {
             return parsed
         }
-        let errStr = String(data: err.data, encoding: .utf8)?
+        let errStr = String(data: errSnap.data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let msg = errStr.isEmpty ? "Could not parse asys dev-scan output." : errStr
         return AsysScanOutput(findings: [], elapsedSecs: 0, errorMessage: msg)
     }
 
-    /// Read until EOF or `limit`. One extra byte past the limit marks the pipe
-    /// truncated so a scan that ends exactly on the cap still parses.
+    /// Read until EOF or `limit` via Swift's throwing `read(upToCount:)` (never
+    /// ObjC `readData(ofLength:)`, which raises an uncatchable `NSException` on
+    /// `EBADF` if a timed-out reader's handle is closed). One extra byte past the
+    /// limit marks the pipe truncated so a scan ending right on the cap parses.
     private static func drainCapped(_ handle: FileHandle, into box: ScanPipeBox,
                                     gate: ScanStopGate, limit: Int) {
         var total = 0
         while total < limit {
-            let chunk = handle.readData(ofLength: 64 * 1024)
-            if chunk.isEmpty { return }
+            guard let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty else { return }
             let room = limit - total
             if chunk.count > room {
-                box.data.append(chunk.prefix(room))
-                box.truncated = true
+                box.append(Data(chunk.prefix(room)))
+                box.markTruncated()
                 gate.signal("truncated")
                 return
             }
-            box.data.append(chunk)
+            box.append(chunk)
             total += chunk.count
         }
         if total >= limit {
-            let extra = handle.readData(ofLength: 1)
-            if !extra.isEmpty {
-                box.truncated = true
+            if let extra = try? handle.read(upToCount: 1), !extra.isEmpty {
+                box.markTruncated()
                 gate.signal("truncated")
             }
         }
@@ -280,6 +298,31 @@ private final class ScanStopGate: @unchecked Sendable {
 }
 
 private final class ScanPipeBox: @unchecked Sendable {
-    var data = Data()
-    var truncated = false
+    private let lock = NSLock()
+    private var storage = Data()
+    private var isTruncated = false
+
+    var truncated: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isTruncated
+    }
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        storage.append(chunk)
+        lock.unlock()
+    }
+
+    func markTruncated() {
+        lock.lock()
+        isTruncated = true
+        lock.unlock()
+    }
+
+    func snapshot() -> (data: Data, truncated: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (storage, isTruncated)
+    }
 }

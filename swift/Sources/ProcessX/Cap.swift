@@ -212,7 +212,7 @@ enum CapPersistence {
         }
     }
 
-    private static func isOurRecord(_ record: CapRecord) -> Bool {
+    static func isOurRecord(_ record: CapRecord) -> Bool {
         guard let info = processBSDInfo(of: getpid()) else { return false }
         let sec = UInt64(info.pbi_start_tvsec)
         guard sec > 0, record.ownerPid == getpid(), record.ownerStartSec == sec else { return false }
@@ -466,6 +466,14 @@ struct PidMeter {
     var ticks: UInt64
     var at: CFAbsoluteTime
     var rate: Double?
+    /// True only once this pid actually measured busy (`> hotJoinPct` or needed
+    /// for `hotCoverage`), never merely because its baseline `rate` was `nil`.
+    var everHot: Bool = false
+    /// Consecutive measured steps where a confirmed-hot pid stayed below `hotStayPct`
+    /// even after normalizing by `runFraction`. Prevents a single starved 4–10 ms
+    /// slice on an oversubscribed host from evicting a live burner into 1 s of
+    /// uncapped execution.
+    var quietSteps: Int = 0
 }
 
 /// `p_stat` via `PROC_PIDT_SHORTBSDINFO` — the SSTOP check without the path
@@ -485,6 +493,10 @@ private final class LiveCap {
     /// Share of each period the group is allowed to run. Starts at 1 so an app
     /// that was never going to hit its cap is never stopped for it.
     var runFraction: Double = 1
+    /// Actual `run / (run + stop)` delivered in the last period (accounts for
+    /// timer wakeup jitter and `maxStopMs`), so the multiplicative controller
+    /// scales from the true duty cycle rather than the nominal request.
+    var deliveredFraction: Double?
     var running = true
     /// Time of the last controller step; 0 = the next step only takes a baseline.
     var lastStamp: CFAbsoluteTime = 0
@@ -574,10 +586,13 @@ final class Capper: @unchecked Sendable {
     private static let periodMs = 200
     /// Never freeze completely. A group always gets a sliver of every period, so a
     /// capped app can still process a quit request and can still be measured.
-    /// The floor is also the limit of the feature: a cap can't hold a process
-    /// below ~2 % of what it would use unconstrained.
     private static let minRunMs = 4
-    private static var minFraction: Double { Double(minRunMs) / Double(periodMs) }
+    /// Longest stop window when `minRunMs` or scheduling jitter on a loaded host
+    /// delivers more run time than a 200 ms period's share allows. Stretching the
+    /// stop phase preserves the closed-loop duty cycle (`actualRun / (actualRun + stop)`)
+    /// instead of saturating above target under multi-process load.
+    private static let maxStopMs = 800
+    private static var minFraction: Double { Double(minRunMs) / Double(minRunMs + maxStopMs) }
     /// How much of the way to the newly-computed ideal we move each period.
     /// Below ~1 the loop damps overshoot on bursty processes.
     private static let gain = 0.6
@@ -594,8 +609,9 @@ final class Capper: @unchecked Sendable {
     /// set just because the cap is working.
     private static let hotJoinPct = 1.0
     private static let hotStayPct = 0.25
+    private static let hotEvictQuietSteps = 8
 
-    private let queue = DispatchQueue(label: "processx.cap", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "processx.cap", qos: .userInteractive)
 
     /// Arm whatever GCD thread is serving `processx.cap`. Idempotent.
     func armEmergencyAltStack() {
@@ -650,9 +666,9 @@ final class Capper: @unchecked Sendable {
     func reconcileWithDisk() {
         queue.async {
             let onDisk = CapPersistence.read()
-            let onDiskKeys = Set(onDisk.map(\.key))
+            let ourOnDiskKeys = Set(onDisk.filter(CapPersistence.isOurRecord).map(\.key))
             for key in Array(self.caps.keys) {
-                if !onDiskKeys.contains(key) {
+                if !ourOnDiskKeys.contains(key) {
                     self.clearLocked(key)
                 }
             }
@@ -666,6 +682,10 @@ final class Capper: @unchecked Sendable {
         queue.async {
             if let existing = self.caps[key] {
                 self.retarget(existing, to: targets)
+                if existing.targets.isEmpty {
+                    self.clearLocked(key)
+                    return
+                }
                 existing.percent = percent
                 self.persist()
                 Audit.log("CAP      key=\(key) name=\(name) pct=\(Int(percent)) (updated)")
@@ -673,10 +693,14 @@ final class Capper: @unchecked Sendable {
             }
             self.generation += 1
             let c = LiveCap(key: key, name: name, percent: percent, targets: [], gen: self.generation)
-            // Admission verifies identity and arms the exit/exec watch; a pid that
-            // is already gone (or reused) never becomes a target. Nothing is
-            // stopped here.
-            c.targets = targets.filter { self.admit(c, $0) }
+            // Admission verifies identity, stamps kernel start time, and arms the
+            // exit/exec watch; a pid that is already gone (or reused) never becomes
+            // a target. Nothing is stopped here.
+            c.targets = targets.compactMap { self.admit(c, $0) }
+            guard !c.targets.isEmpty else {
+                c.shutdown()
+                return
+            }
             self.caps[key] = c
             // Order is load-bearing: the recovery record and the guardian must both
             // exist before any process is suspended, not after. A record that did
@@ -727,6 +751,7 @@ final class Capper: @unchecked Sendable {
             // measured across a pause boundary describes two different regimes.
             c.lastStamp = 0
             c.runFraction = 1
+            c.deliveredFraction = nil
             c.meters.removeAll()
             c.hot = nil
             self.persist()
@@ -765,8 +790,13 @@ final class Capper: @unchecked Sendable {
                     continue
                 }
                 if list != c.targets {
+                    let before = c.targets
                     self.retarget(c, to: list)
-                    changed = true
+                    if c.targets.isEmpty {
+                        self.clearLocked(key)
+                        continue
+                    }
+                    if c.targets != before { changed = true }
                 }
             }
             // Only touch the disk when the pid set actually moved — this runs every
@@ -808,12 +838,24 @@ final class Capper: @unchecked Sendable {
     /// Swap a cap's pid set, resuming anything being dropped — a target removed
     /// during the stopped phase would otherwise never be resumed by anyone.
     private func retarget(_ c: LiveCap, to fresh: [CapTarget]) {
-        // Settle exits/execs first, so a pid that died and was reused since the
-        // last sample is treated as the newcomer it is, not as a kept target.
+        // Settle exits/execs (and unwatched prunes) first, so a pid that died and
+        // was reused since the last sample is treated as the newcomer it is.
         drain(c)
-        let keep = Set(fresh.map(\.pid))
+        pruneUnwatched(c)
+        var freshByPid: [pid_t: CapTarget] = [:]
+        for f in fresh where freshByPid[f.pid] == nil { freshByPid[f.pid] = f }
+
+        func sameIdentity(_ cur: CapTarget, _ incoming: CapTarget) -> Bool {
+            guard cur.pid == incoming.pid, cur.path == incoming.path else { return false }
+            if incoming.startedAtSec > 0 {
+                return cur.startedAtSec == incoming.startedAtSec && cur.startedAtUsec == incoming.startedAtUsec
+            }
+            return true
+        }
+
         var dropped: Set<pid_t> = []
-        for t in c.targets where !keep.contains(t.pid) {
+        for t in c.targets {
+            if let incoming = freshByPid[t.pid], sameIdentity(t, incoming) { continue }
             if c.stoppedByUs.remove(t.pid) != nil,
                isSameProcess(t.pid, path: t.path, startedAtSec: t.startedAtSec, startedAtUsec: t.startedAtUsec) {
                 _ = kill(t.pid, SIGCONT)
@@ -822,10 +864,20 @@ final class Capper: @unchecked Sendable {
             dropped.insert(t.pid)
         }
         if !dropped.isEmpty { forget(c, dropped, alive: true) }
-        let existing = Set(c.targets.map(\.pid))
-        let newTargets = fresh.filter { !existing.contains($0.pid) && admit(c, $0) }
-        let admitted = Set(newTargets.map(\.pid))
-        c.targets = fresh.filter { existing.contains($0.pid) || admitted.contains($0.pid) }
+
+        let keptByPid = Dictionary(uniqueKeysWithValues: c.targets.map { ($0.pid, $0) })
+        var updatedTargets: [CapTarget] = []
+        var newTargets: [CapTarget] = []
+        var seenPids: Set<pid_t> = []
+        for f in fresh where seenPids.insert(f.pid).inserted {
+            if let kept = keptByPid[f.pid] {
+                updatedTargets.append(kept)
+            } else if let admitted = admit(c, f) {
+                updatedTargets.append(admitted)
+                newTargets.append(admitted)
+            }
+        }
+        c.targets = updatedTargets
         publishEmergency()
         if !newTargets.isEmpty {
             // Persist the new target list before anything can stop a newly
@@ -871,11 +923,12 @@ final class Capper: @unchecked Sendable {
     /// is drained before every signal batch. Without a kqueue the target is
     /// still admitted, but verified with `isSameProcess` before every signal,
     /// exactly as before 1.2.12.
-    private func admit(_ c: LiveCap, _ t: CapTarget) -> Bool {
+    private func admit(_ c: LiveCap, _ t: CapTarget) -> CapTarget? {
         guard t.pid > 0, let info = processBSDInfo(of: t.pid), info.pbi_status != Self.zombieStatus,
-              executablePath(of: t.pid) == t.path else { return false }
+              executablePath(of: t.pid) == t.path else { return nil }
         let sec = UInt64(info.pbi_start_tvsec), usec = UInt64(info.pbi_start_tvusec)
-        if t.startedAtSec > 0, sec != t.startedAtSec || usec != t.startedAtUsec { return false }
+        if t.startedAtSec > 0, sec != t.startedAtSec || usec != t.startedAtUsec { return nil }
+        let verified = CapTarget(pid: t.pid, path: t.path, startedAtSec: sec, startedAtUsec: usec)
         if c.kq >= 0 {
             // kevent64 for registration *and* drain: XNU fixes a kqueue's flavour
             // on first use, and kevent64 reads nothing from knotes added through
@@ -888,16 +941,16 @@ final class Capper: @unchecked Sendable {
                       UInt64(again.pbi_start_tvsec) == sec, UInt64(again.pbi_start_tvusec) == usec,
                       executablePath(of: t.pid) == t.path else {
                     unwatch(c, t.pid)
-                    return false
+                    return nil
                 }
                 c.watched[t.pid] = (sec, usec)
                 c.unwatched.remove(t.pid)
-                return true
+                return verified
             }
-            if errno == ESRCH { return false }
+            if errno == ESRCH { return nil }
         }
         c.unwatched.insert(t.pid)
-        return true
+        return verified
     }
 
     private func unwatch(_ c: LiveCap, _ pid: pid_t) {
@@ -1072,7 +1125,16 @@ final class Capper: @unchecked Sendable {
             guard let ticks = Self.cpuTicks(pid) else { continue }
             if var m = c.meters[pid] {
                 if ticks >= m.ticks, now > m.at {
-                    m.rate = Double(ticks - m.ticks) * Sampler.ticksToNanos / 1_000_000_000 / (now - m.at) * 100
+                    let rate = Double(ticks - m.ticks) * Sampler.ticksToNanos / 1_000_000_000 / (now - m.at) * 100
+                    m.rate = rate
+                    let confirmedHot = m.everHot && (c.hot?.contains(pid) ?? false)
+                    let activeShare = max(c.deliveredFraction ?? c.runFraction, 0.02)
+                    let effectiveRate = confirmedHot ? (rate / activeShare) : rate
+                    if effectiveRate > Self.hotStayPct {
+                        m.quietSteps = 0
+                    } else if confirmedHot {
+                        m.quietSteps &+= 1
+                    }
                 } else {
                     m.rate = nil                     // counter went backwards: re-baseline
                 }
@@ -1092,23 +1154,37 @@ final class Capper: @unchecked Sendable {
         return any ? total : nil
     }
 
-    /// The hot set: every pid above `hotJoinPct` (`hotStayPct` if already hot),
-    /// every pid with no rate yet, and then the busiest of the rest until at
-    /// least `hotCoverage` of the group's CPU is inside.
+    /// The hot set: every pid above `hotJoinPct` (`hotStayPct` awake-equivalent
+    /// with an 8-step grace streak if already hot), every pid with no rate yet,
+    /// and then the busiest of the rest until at least `hotCoverage` of the
+    /// group's CPU is inside.
     private func recomputeHot(_ c: LiveCap) {
         let was = c.hot
+        let activeShare = max(c.deliveredFraction ?? c.runFraction, 0.02)
         var hot: Set<pid_t> = []
         var rest: [(pid: pid_t, rate: Double)] = []
         var total = 0.0, covered = 0.0
         for t in c.targets {
-            guard let r = c.meters[t.pid]?.rate else { hot.insert(t.pid); continue }
+            guard var m = c.meters[t.pid], let r = m.rate else { hot.insert(t.pid); continue }
             total += r
-            let bar = (was?.contains(t.pid) ?? false) ? Self.hotStayPct : Self.hotJoinPct
-            if r > bar {
+            let confirmedHot = m.everHot && (was?.contains(t.pid) ?? false)
+            let awakeRate = confirmedHot ? (r / activeShare) : r
+            let keepHot = confirmedHot && (awakeRate > Self.hotStayPct || m.quietSteps < Self.hotEvictQuietSteps)
+            if keepHot || (!confirmedHot && r > Self.hotJoinPct) {
                 hot.insert(t.pid)
                 covered += r
-            } else if r > 0 {
-                rest.append((t.pid, r))
+                if !m.everHot {
+                    m.everHot = true
+                    m.quietSteps = 0
+                    c.meters[t.pid] = m
+                }
+            } else {
+                if m.everHot {
+                    m.everHot = false
+                    m.quietSteps = 0
+                    c.meters[t.pid] = m
+                }
+                if r > 0 { rest.append((t.pid, r)) }
             }
         }
         if covered < Self.hotCoverage * total {
@@ -1117,6 +1193,11 @@ final class Capper: @unchecked Sendable {
                 guard covered < Self.hotCoverage * total else { break }
                 hot.insert(e.pid)
                 covered += e.rate
+                if var m = c.meters[e.pid], !m.everHot {
+                    m.everHot = true
+                    m.quietSteps = 0
+                    c.meters[e.pid] = m
+                }
             }
         }
         c.hot = hot
@@ -1165,7 +1246,8 @@ final class Capper: @unchecked Sendable {
             // (achieved ≈ 0) is pushed back to full speed: a cap is a ceiling,
             // never a floor.
             let target = max(c.percent, 0.5)
-            let ideal = achieved < 0.05 ? 1.0 : min(1.0, c.runFraction * target / achieved)
+            let basis = c.deliveredFraction ?? c.runFraction
+            let ideal = achieved < 0.05 ? 1.0 : min(1.0, basis * target / achieved)
             c.runFraction = min(1, max(Self.minFraction, c.runFraction + Self.gain * (ideal - c.runFraction)))
         }
         c.lastStamp = now
@@ -1177,17 +1259,25 @@ final class Capper: @unchecked Sendable {
         guard runMs < Self.periodMs else {
             // Not biting. Once measured, check back once a second rather than
             // five times; until then, measure again at the normal period.
+            c.deliveredFraction = 1.0
             let next = measured && groupCPU != nil ? Self.idleStepMs : Self.periodMs
             scheduleAfter(ms: next, for: c) { [weak self] in
                 self?.step(key: key, gen: gen)
             }
             return
         }
+        let targetFraction = c.runFraction
+        let resumedAt = CFAbsoluteTimeGetCurrent()
         scheduleAfter(ms: runMs, for: c) { [weak self] in
             guard let self, let c = self.caps[key], c.gen == gen else { return }
             // Paused since this period began: skip the stop, keep the schedule.
             if !c.paused { self.suspend(c) }
-            self.scheduleAfter(ms: Self.periodMs - runMs, for: c) { [weak self] in
+            let actualRunMs = max(Double(runMs), (CFAbsoluteTimeGetCurrent() - resumedAt) * 1000.0)
+            let f = max(Self.minFraction, min(0.995, targetFraction))
+            let idealStopMs = Int((actualRunMs * (1.0 - f) / f).rounded())
+            let stopMs = min(Self.maxStopMs, max(Self.periodMs - runMs, idealStopMs))
+            c.deliveredFraction = actualRunMs / max(1.0, actualRunMs + Double(stopMs))
+            self.scheduleAfter(ms: stopMs, for: c) { [weak self] in
                 self?.step(key: key, gen: gen)
             }
         }
