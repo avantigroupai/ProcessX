@@ -242,9 +242,10 @@ async function suiteFuzz() {
   // Either a clean 2xx/4xx, or a defensive socket close (reset) — both mean the
   // 1 MB body cap held and the server did not OOM or hang.
   check(r1.reset || [200, 400, 403, 413].includes(r1.status), 'oversized body capped without crash', `status ${r1.status}${r1.reset ? ' (socket reset)' : ''}`);
-  // Malformed JSON → treated as empty, no crash.
+  // Malformed JSON → rejected with 400, no crash.
   const r2 = await req('POST', '/api/deprioritize', { headers: sameOrigin, body: '{not json' });
-  check(r2.status === 200 && Array.isArray(r2.json?.applied), 'malformed JSON → empty action, 200');
+  check(r2.status === 400 && r2.json?.error === 'invalid JSON body', 'malformed JSON → 400 invalid JSON body',
+    `status=${r2.status} body=${r2.text}`);
   // Wrong types for pids.
   for (const pids of ['not-an-array', 42, { a: 1 }, [null], ['abc'], [1.5], [-1], [0], [999999999]]) {
     const r = await req('POST', '/api/deprioritize', { headers: sameOrigin, body: { pids } });
@@ -744,6 +745,106 @@ async function suiteAuditV1214() {
         try { claudeSim2.kill('SIGKILL'); } catch { /* gone */ }
       }
     }
+
+    // 2c. Sibling non-quickfast POST endpoints (/api/config, /api/deprioritize, /api/restore)
+    // must reject blank, whitespace, null, array, primitive, and malformed JSON bodies with 400
+    // and perform zero disk/config/process state mutations; valid objects must not coerce truthy
+    // non-booleans (e.g. {"all":"false"}) or non-string group keys (e.g. {"group":["a:..."]}).
+    await req('POST', '/api/config', { headers: sameOrigin, body: { auto: false, cpuThreshold: 37 } });
+    try { fs.unlinkSync(STATE); } catch { /* absent */ }
+    const badJsonBodies = [
+      ['no-body', null],
+      ['blank', ''],
+      ['spaces', '   '],
+      ['whitespace', '\n\t '],
+      ['null', 'null'],
+      ['empty-array', '[]'],
+      ['pid-array', '[1]'],
+      ['bool-true', 'true'],
+      ['bool-false', 'false'],
+      ['number', '42'],
+      ['string', '"all"'],
+      ['malformed', '{"auto":'],
+    ];
+    for (const ep of ['/api/config', '/api/deprioritize', '/api/restore']) {
+      for (const [label, rawBody] of badJsonBodies) {
+        const r = await req('POST', ep, { headers: sameOrigin, body: rawBody });
+        check(r.status === 400 && r.json?.error === 'invalid JSON body',
+          `${ep} rejects ${label} body (${JSON.stringify(rawBody)}) with 400`,
+          `status=${r.status} body=${r.text}`);
+      }
+    }
+    check(!fs.existsSync(STATE),
+      'non-quickfast POST endpoints write zero disk state on blank/null/array/primitive/malformed JSON');
+    const cfgAfterBad = await req('GET', '/api/config');
+    check(cfgAfterBad.json?.auto === false && cfgAfterBad.json?.cpuThreshold === 37,
+      'config unchanged after blank/null/array/primitive/malformed POSTs',
+      JSON.stringify(cfgAfterBad.json));
+
+    // Valid no-op objects must also avoid gratuitous disk writes when nothing changes.
+    await req('POST', '/api/config', { headers: sameOrigin, body: {} });
+    await req('POST', '/api/config', { headers: sameOrigin, body: { cpuThreshold: 4 } });
+    await req('POST', '/api/restore', { headers: sameOrigin, body: {} });
+    await req('POST', '/api/restore', { headers: sameOrigin, body: { pids: [] } });
+    await req('POST', '/api/deprioritize', { headers: sameOrigin, body: {} });
+    check(!fs.existsSync(STATE),
+      'no-op valid object POSTs on /api/config, /api/restore, /api/deprioritize do not rewrite STATE');
+    await req('POST', '/api/config', { headers: sameOrigin, body: { cpuThreshold: 25 } });
+
+    if (os.platform() === 'darwin') {
+      const tmpBin = path.join(os.tmpdir(), `px-qa-sleep-${process.pid}`);
+      try { fs.unlinkSync(tmpBin); } catch { /* absent */ }
+      fs.symlinkSync('/bin/sleep', tmpBin);
+      const detachedOut = (await run('/bin/sh', ['-c', `"${tmpBin}" 60 </dev/null >/dev/null 2>&1 & echo $!`])).out.trim();
+      const sPid = Number(detachedOut);
+      try {
+        await sleep(500);
+        const snapPre = await req('GET', '/api/snapshot?f=1');
+        const victimGroup = `d:px-qa-sleep-${process.pid}`;
+        check(sPid > 0 && (snapPre.json?.groups || []).some((g) => g.key === victimGroup),
+          'isolated sacrificial daemon group present', `${victimGroup} pid=${sPid}`);
+        const rSlow = await req('POST', '/api/deprioritize', { headers: sameOrigin, body: { pids: [sPid] } });
+        if (check((rSlow.json?.applied || []).some((a) => a.pid === sPid), 'sibling contract sacrificial pid slowed')) {
+          for (const trap of [
+            { all: 'false' },
+            { all: 1 },
+            { all: [] },
+            { group: [victimGroup] },
+            { group: true },
+          ]) {
+            const rTrap = await req('POST', '/api/restore', { headers: sameOrigin, body: trap });
+            check(rTrap.status === 200 && (rTrap.json?.restored || []).length === 0,
+              `/api/restore ignores non-boolean/non-string coercion payload ${JSON.stringify(trap)}`,
+              JSON.stringify(rTrap.json));
+          }
+          const snapMid = await req('GET', '/api/snapshot?f=1');
+          check((snapMid.json?.slowed || []).some((s) => s.pid === sPid),
+            'sacrificial pid stays slowed after /api/restore coercion payloads',
+            JSON.stringify(snapMid.json?.slowed));
+
+          await req('POST', '/api/restore', { headers: sameOrigin, body: { pids: [sPid] } });
+          for (const trap of [
+            { group: [victimGroup] },
+            { group: true },
+            { group: 123 },
+          ]) {
+            const rTrap = await req('POST', '/api/deprioritize', { headers: sameOrigin, body: trap });
+            check(rTrap.status === 200 && (rTrap.json?.applied || []).length === 0,
+              `/api/deprioritize ignores non-string group coercion payload ${JSON.stringify(trap)}`,
+              JSON.stringify(rTrap.json));
+            if ((rTrap.json?.applied || []).length) {
+              await req('POST', '/api/restore', { headers: sameOrigin, body: { group: victimGroup } }).catch(() => {});
+            }
+          }
+        }
+      } finally {
+        if (sPid > 0) {
+          await run('/usr/sbin/taskpolicy', ['-B', '-p', String(sPid)]);
+          try { process.kill(sPid, 'SIGKILL'); } catch { /* gone */ }
+        }
+        try { fs.unlinkSync(tmpBin); } catch { /* gone */ }
+      }
+    }
   } finally {
     // Clean up in case a broken server mutated real processes during RED testing
     for (let i = 0; i < 3; i++) {
@@ -837,7 +938,10 @@ async function suiteAuditV1214() {
       await restartServer(() => {
         fs.writeFileSync(STATE, JSON.stringify({ bg: liveBg, config: { auto: false, cpuThreshold: 25 } }), { mode: 0o600 });
       });
-      await req('POST', '/api/restore', { headers: sameOrigin, body: { all: true } });
+      const rRestAll = await req('POST', '/api/restore', { headers: sameOrigin, body: { all: true }, timeout: 20000 });
+      check(rRestAll.status === 200 && !rRestAll.reset,
+        'restore({all:true}) across >200 processes completes 200 without readBody timeout reset',
+        `status=${rRestAll.status} reset=${!!rRestAll.reset}`);
       const afterAll = JSON.parse(fs.readFileSync(STATE, 'utf8'));
       eq((afterAll.bg || []).length, 0, 'restore({all:true}) clears all >200 live records without MAX_PIDS=200 truncation');
     } finally {
