@@ -497,6 +497,16 @@ private final class LiveCap {
     /// timer wakeup jitter and `maxStopMs`), so the multiplicative controller
     /// scales from the true duty cycle rather than the nominal request.
     var deliveredFraction: Double?
+    /// Measured wall-clock run duration (ms) of the period that just suspended,
+    /// used to compute the exact wall-clock delivered fraction at the next `step`.
+    var lastRunDurationMs: Double?
+    /// Unpaid stop duration (ms) carried across periods when `maxStopMs` clamps
+    /// a jitter spike on a heavily loaded host.
+    var stopDebtMs: Double = 0
+    /// Bounded cumulative CPU overrun (nanoseconds above `percent` budget) so
+    /// multi-step escapes or load-induced wakeup spikes are paid back over
+    /// subsequent periods instead of ratcheting average CPU upward.
+    var cpuDebtNs: Double = 0
     var running = true
     /// Time of the last controller step; 0 = the next step only takes a baseline.
     var lastStamp: CFAbsoluteTime = 0
@@ -609,7 +619,7 @@ final class Capper: @unchecked Sendable {
     /// set just because the cap is working.
     private static let hotJoinPct = 1.0
     private static let hotStayPct = 0.25
-    private static let hotEvictQuietSteps = 8
+    private static let hotEvictQuietSteps = 25
 
     private let queue = DispatchQueue(label: "processx.cap", qos: .userInteractive)
 
@@ -686,7 +696,11 @@ final class Capper: @unchecked Sendable {
                     self.clearLocked(key)
                     return
                 }
-                existing.percent = percent
+                if existing.percent != percent {
+                    existing.percent = percent
+                    existing.stopDebtMs = 0
+                    existing.cpuDebtNs = 0
+                }
                 self.persist()
                 Audit.log("CAP      key=\(key) name=\(name) pct=\(Int(percent)) (updated)")
                 return
@@ -752,6 +766,9 @@ final class Capper: @unchecked Sendable {
             c.lastStamp = 0
             c.runFraction = 1
             c.deliveredFraction = nil
+            c.lastRunDurationMs = nil
+            c.stopDebtMs = 0
+            c.cpuDebtNs = 0
             c.meters.removeAll()
             c.hot = nil
             self.persist()
@@ -890,6 +907,9 @@ final class Capper: @unchecked Sendable {
             // A newly joined helper brings its lifetime CPU ticks; reset the baseline
             // so the next period does not mistake that jump for a 10000% CPU burst.
             c.lastStamp = 0
+            c.lastRunDurationMs = nil
+            c.stopDebtMs = 0
+            c.cpuDebtNs = 0
         }
     }
 
@@ -1113,19 +1133,23 @@ final class Capper: @unchecked Sendable {
 
     /// Read CPU for the pids that need it this step — the hot set every period,
     /// everything about once a second — and return the group's CPU (% of one
-    /// core) as the sum of each pid's latest rate, nil while nothing has a rate.
-    private func measure(_ c: LiveCap, now: CFAbsoluteTime) -> Double? {
+    /// core) as the sum of each pid's latest rate plus exact CPU nanoseconds
+    /// observed across all sampled tick deltas in this step, nil while nothing has a rate.
+    private func measure(_ c: LiveCap, now: CFAbsoluteTime) -> (ratePct: Double, stepCpuNs: Double)? {
         let full = c.hot == nil || now - c.lastFullRead >= Self.fullReadInterval
         // Pids without a rate are hot by default; re-rank as soon as they have
         // one, so idle helpers stop being stopped after one period, not one second.
         let rerank = full || c.targets.contains { c.meters[$0.pid]?.rate == nil }
+        var stepCpuNs = 0.0
         for t in c.targets {
             let pid = t.pid
             if !full, let hot = c.hot, !hot.contains(pid), c.meters[pid] != nil { continue }
             guard let ticks = Self.cpuTicks(pid) else { continue }
             if var m = c.meters[pid] {
                 if ticks >= m.ticks, now > m.at {
-                    let rate = Double(ticks - m.ticks) * Sampler.ticksToNanos / 1_000_000_000 / (now - m.at) * 100
+                    let deltaNs = Double(ticks - m.ticks) * Sampler.ticksToNanos
+                    stepCpuNs += deltaNs
+                    let rate = deltaNs / 1_000_000_000 / (now - m.at) * 100
                     m.rate = rate
                     let confirmedHot = m.everHot && (c.hot?.contains(pid) ?? false)
                     let activeShare = max(c.deliveredFraction ?? c.runFraction, 0.02)
@@ -1151,7 +1175,7 @@ final class Capper: @unchecked Sendable {
         for t in c.targets {
             if let r = c.meters[t.pid]?.rate { total += r; any = true }
         }
-        return any ? total : nil
+        return any ? (total, stepCpuNs) : nil
     }
 
     /// The hot set: every pid above `hotJoinPct` (`hotStayPct` awake-equivalent
@@ -1238,28 +1262,49 @@ final class Capper: @unchecked Sendable {
 
         let now = CFAbsoluteTimeGetCurrent()
         let measured = c.lastStamp > 0
-        let groupCPU = measure(c, now: now)
-        if measured, let achieved = groupCPU {
+        let stepDt = measured ? max(0.001, now - c.lastStamp) : 0
+        if measured, let runDurMs = c.lastRunDurationMs {
+            let periodDurMs = max(runDurMs, stepDt * 1000.0)
+            c.deliveredFraction = min(1.0, max(Self.minFraction, runDurMs / max(1.0, periodDurMs)))
+        }
+        let sample = measure(c, now: now)
+        let groupCPU = sample?.ratePct
+        if measured, let sample {
+            let achieved = sample.ratePct
             c.achieved = achieved
             // CPU is very nearly linear in run time, so the ideal fraction is
             // just the current one scaled by how far off we are. An idle group
             // (achieved ≈ 0) is pushed back to full speed: a cap is a ceiling,
-            // never a floor.
+            // never a floor. Positive cumulative overrun debt nudges the effective
+            // target slightly downward until any spike or un-hot breakout is repaid.
             let target = max(c.percent, 0.5)
-            let basis = c.deliveredFraction ?? c.runFraction
-            let ideal = achieved < 0.05 ? 1.0 : min(1.0, basis * target / achieved)
-            c.runFraction = min(1, max(Self.minFraction, c.runFraction + Self.gain * (ideal - c.runFraction)))
+            if achieved < 0.05 {
+                c.cpuDebtNs = 0
+                c.runFraction = min(1, max(Self.minFraction, c.runFraction + Self.gain * (1.0 - c.runFraction)))
+            } else {
+                let allowedNs = (target / 100.0) * stepDt * 1_000_000_000.0
+                let maxDebtNs = (target / 100.0) * 4.0 * 1_000_000_000.0
+                c.cpuDebtNs = min(maxDebtNs, max(0, c.cpuDebtNs + (sample.stepCpuNs - allowedNs)))
+                let debtTrimPct = (c.cpuDebtNs / 1_000_000_000.0) * 100.0 * 0.5
+                let effectiveTarget = max(target * 0.35, target - debtTrimPct)
+                let basis = c.deliveredFraction ?? c.runFraction
+                let ideal = min(1.0, basis * effectiveTarget / achieved)
+                c.runFraction = min(1, max(Self.minFraction, c.runFraction + Self.gain * (ideal - c.runFraction)))
+            }
         }
         c.lastStamp = now
 
         let runMs = min(Self.periodMs,
                         max(Self.minRunMs, Int((c.runFraction * Double(Self.periodMs)).rounded())))
+        let resumedAt = CFAbsoluteTimeGetCurrent()
         resume(c)
 
         guard runMs < Self.periodMs else {
             // Not biting. Once measured, check back once a second rather than
             // five times; until then, measure again at the normal period.
             c.deliveredFraction = 1.0
+            c.lastRunDurationMs = nil
+            c.stopDebtMs = 0
             let next = measured && groupCPU != nil ? Self.idleStepMs : Self.periodMs
             scheduleAfter(ms: next, for: c) { [weak self] in
                 self?.step(key: key, gen: gen)
@@ -1267,15 +1312,16 @@ final class Capper: @unchecked Sendable {
             return
         }
         let targetFraction = c.runFraction
-        let resumedAt = CFAbsoluteTimeGetCurrent()
         scheduleAfter(ms: runMs, for: c) { [weak self] in
             guard let self, let c = self.caps[key], c.gen == gen else { return }
             // Paused since this period began: skip the stop, keep the schedule.
             if !c.paused { self.suspend(c) }
             let actualRunMs = max(Double(runMs), (CFAbsoluteTimeGetCurrent() - resumedAt) * 1000.0)
+            c.lastRunDurationMs = actualRunMs
             let f = max(Self.minFraction, min(0.995, targetFraction))
-            let idealStopMs = Int((actualRunMs * (1.0 - f) / f).rounded())
-            let stopMs = min(Self.maxStopMs, max(Self.periodMs - runMs, idealStopMs))
+            let requiredStopMs = actualRunMs * (1.0 - f) / f + c.stopDebtMs
+            let stopMs = min(Self.maxStopMs, max(Self.periodMs - runMs, Int(requiredStopMs.rounded())))
+            c.stopDebtMs = min(Double(Self.maxStopMs * 3), max(0, requiredStopMs - Double(stopMs)))
             c.deliveredFraction = actualRunMs / max(1.0, actualRunMs + Double(stopMs))
             self.scheduleAfter(ms: stopMs, for: c) { [weak self] in
                 self?.step(key: key, gen: gen)

@@ -60,13 +60,26 @@ const server = http.createServer(async (req, res) => {
         const body = await readBody(req);
         if (body.__tooLarge) return send(res, 413, { error: 'body too large' });
         if (body.__aborted) return send(res, 400, { error: 'request aborted' });
+        if (body.__badJson) return send(res, 400, { error: 'invalid JSON body' });
         const updated = await withActionLock(() => {
-          if (typeof body.auto === 'boolean') config.auto = body.auto;
-          if (Number.isFinite(body.cpuThreshold) && body.cpuThreshold >= 5 && body.cpuThreshold <= 100) {
-            config.cpuThreshold = body.cpuThreshold;
+          let changed = false;
+          if (typeof body.auto === 'boolean' && config.auto !== body.auto) {
+            config.auto = body.auto;
+            changed = true;
           }
-          syncAutoTimer();
-          saveState(true);
+          if (
+            Number.isFinite(body.cpuThreshold)
+            && body.cpuThreshold >= 5
+            && body.cpuThreshold <= 100
+            && config.cpuThreshold !== body.cpuThreshold
+          ) {
+            config.cpuThreshold = body.cpuThreshold;
+            changed = true;
+          }
+          if (changed) {
+            syncAutoTimer();
+            saveState(true);
+          }
           return { auto: config.auto, cpuThreshold: config.cpuThreshold };
         });
         return send(res, 200, updated);
@@ -80,8 +93,9 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       if (body.__tooLarge) return send(res, 413, { error: 'body too large' });
       if (body.__aborted) return send(res, 400, { error: 'request aborted' });
+      if (body.__badJson) return send(res, 400, { error: 'invalid JSON body' });
       const clientPids = sanitizePids(body.pids);
-      const groupKey = body.group ? String(body.group) : null;
+      const groupKey = typeof body.group === 'string' && body.group.length > 0 ? body.group : null;
       const result = await withActionLock(async () => {
         let pids = clientPids;
         if (groupKey) {
@@ -99,9 +113,10 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       if (body.__tooLarge) return send(res, 413, { error: 'body too large' });
       if (body.__aborted) return send(res, 400, { error: 'request aborted' });
+      if (body.__badJson) return send(res, 400, { error: 'invalid JSON body' });
       const clientPids = sanitizePids(body.pids);
-      const groupKey = body.group ? String(body.group) : null;
-      const restoreAll = Boolean(body.all);
+      const groupKey = typeof body.group === 'string' && body.group.length > 0 ? body.group : null;
+      const restoreAll = body.all === true;
       const result = await withActionLock(async () => {
         const { bgMap } = require('./lib/state');
         let pids = clientPids;

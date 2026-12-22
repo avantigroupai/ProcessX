@@ -656,12 +656,8 @@ enum AgentCLI {
 
             for item in inputs {
                 let expanded = expandTilde(item.path, home: home)
-                if DiskCleanupEngine.isSymlink(expanded) {
-                    rejected.append(CleanupRejectedPayload(path: item.path, reason: "symlink rejected"))
-                    continue
-                }
-                guard DiskCleanupEngine.isPathAllowed(expanded, home: home) else {
-                    rejected.append(CleanupRejectedPayload(path: item.path, reason: "blocked by DiskCleanup safety denylist"))
+                if let reason = DiskCleanupEngine.cleanupRejectionReason(for: expanded, home: home) {
+                    rejected.append(CleanupRejectedPayload(path: item.path, reason: reason))
                     continue
                 }
                 let lower = expanded.lowercased()

@@ -539,7 +539,16 @@ extension SelfTest {
             try busy.run()
             let idlers = (0..<6).map { _ in sleeper("30") }
             for p in idlers { try p.run() }
-            Thread.sleep(forTimeInterval: 0.3)
+            // Wait until Foundation.Process finishes POSIX_SPAWN_START_SUSPENDED -> SIGCONT
+            // handoff on every child, even on a saturated host.
+            let spawnSettledBy = Date().addingTimeInterval(2.0)
+            while Date() < spawnSettledBy {
+                if !stopped(busy.processIdentifier) && !idlers.contains(where: { stopped($0.processIdentifier) }) {
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            Thread.sleep(forTimeInterval: 0.25)
             // 1 %: the busy pid exceeds it even on a machine so loaded that `yes`
             // only gets a few percent, so the test is about selection, not load.
             capper.set(key: "kq-hot", name: "mix", percent: 1,

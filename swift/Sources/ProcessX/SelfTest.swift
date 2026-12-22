@@ -563,11 +563,14 @@ enum SelfTest {
             // The handler that runs when we crash. kill(2) is the only call it makes.
             CapEmergency.set([pid])
             _ = kill(pid, SIGSTOP)
-            Thread.sleep(forTimeInterval: 0.3)
-            check("child really is suspended", stopped(pid))
+            check("child really is suspended", everStopped(pid, over: 2.0))
             CapEmergency.resumeAll()
-            Thread.sleep(forTimeInterval: 0.3)
-            check("emergency resume unfreezes it", !stopped(pid))
+            var unstopped = false
+            for _ in 0..<100 {
+                if !stopped(pid) { unstopped = true; break }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            check("emergency resume unfreezes it", unstopped)
             // Reader/writer consistency of the shim is asserted in
             // [emergency table], which validates every snapshot it reads.
             CapEmergency.set([])
@@ -1385,8 +1388,14 @@ enum SelfTest {
         check("per-pid GPU time from the accelerators' user clients (P0-1)",
               gpuByPID.values.contains { $0 > 0 }, "\(gpuByPID.count) GPU client pids")
         if let h0 = SystemStats.hostCPUTicks() {
-            Thread.sleep(forTimeInterval: 0.3)
-            let share = SystemStats.hostCPUTicks().flatMap { SystemStats.busyShare(from: h0, to: $0) }
+            var share: Double? = nil
+            for _ in 0..<15 {
+                Thread.sleep(forTimeInterval: 0.1)
+                if let s = SystemStats.hostCPUTicks().flatMap({ SystemStats.busyShare(from: h0, to: $0) }) {
+                    share = s
+                    break
+                }
+            }
             check("host CPU from HOST_CPU_LOAD_INFO", share.map { (0...100).contains($0) } == true,
                   share.map { String(format: "%.1f%% busy", $0) } ?? "no ticks")
         } else {
@@ -1956,6 +1965,69 @@ enum SelfTest {
         check("cleanup --apply removed cache file", !fm.fileExists(atPath: cacheFile.path))
         check("cleanup --apply preserved .claude & Documents",
               fm.fileExists(atPath: claudeFile.path) && fm.fileExists(atPath: docsFile.path))
+
+        // 5b. Post-merge convergence: --from-stdin must accept ~/.cache/<tool> subdirectories
+        // while rejecting arbitrary non-cache trees (~/workspace/uv), bare roots (~/.cache,
+        // ~/Library/Caches), and intermediate-symlinked cache paths (Library/Caches -> Caches.real).
+        let dotToolCache = fakeHome.appendingPathComponent(".cache/example-tool")
+        let nonCacheWorkspace = fakeHome.appendingPathComponent("workspace/uv")
+        try? fm.createDirectory(at: dotToolCache, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: nonCacheWorkspace, withIntermediateDirectories: true)
+        let dotToolFile = dotToolCache.appendingPathComponent("wheel.bin")
+        let workspaceFile = nonCacheWorkspace.appendingPathComponent("main.rs")
+        try? Data(repeating: 0x42, count: 1024).write(to: dotToolFile)
+        try? Data("fn main() {}".utf8).write(to: workspaceFile)
+
+        let postMergeJSON = """
+        {
+          "findings": [
+            { "path": "~/.cache/example-tool", "title": "Dot Cache Tool", "owner": "test", "detector": "caches" },
+            { "path": "~/workspace/uv", "title": "Workspace Source", "owner": "user", "detector": "dir" },
+            { "path": "~/.cache", "title": "Bare Dot Cache", "owner": "user", "detector": "dir" },
+            { "path": "~/Library/Caches", "title": "Bare Library Caches", "owner": "user", "detector": "dir" }
+          ]
+        }
+        """.data(using: .utf8)!
+        var pmApplyPayload: AgentCLI.CleanupPayload?
+        Task.detached {
+            let (p, _) = await AgentCLI.executeCleanup(dryRun: false, fromStdin: true, stdinData: postMergeJSON, home: fakeHome.path)
+            pmApplyPayload = p
+            sem.signal()
+        }
+        sem.wait()
+        check("cleanup --from-stdin accepts ~/.cache/<tool> and rejects non-cache/bare roots",
+              pmApplyPayload?.stdinCandidates.count == 1
+              && pmApplyPayload?.rejected.count == 3
+              && pmApplyPayload?.execution?.deletedFiles == 1
+              && !fm.fileExists(atPath: dotToolFile.path)
+              && fm.fileExists(atPath: workspaceFile.path),
+              "accepted=\(pmApplyPayload?.stdinCandidates.count ?? -1) rejected=\(pmApplyPayload?.rejected.count ?? -1)")
+
+        let midCliHome = tmpDir.appendingPathComponent("mid-cli-home")
+        let midCliReal = midCliHome.appendingPathComponent("Library/Caches.real/com.example.testcache")
+        try? fm.createDirectory(at: midCliReal, withIntermediateDirectories: true)
+        let midCliKeep = midCliReal.appendingPathComponent("keep.bin")
+        try? Data("precious".utf8).write(to: midCliKeep)
+        try? fm.createSymbolicLink(
+            atPath: midCliHome.appendingPathComponent("Library/Caches").path,
+            withDestinationPath: midCliHome.appendingPathComponent("Library/Caches.real").path
+        )
+        let midCliJSON = """
+        { "findings": [ { "path": "~/Library/Caches/com.example.testcache", "title": "Mid Symlink" } ] }
+        """.data(using: .utf8)!
+        var midCliPayload: AgentCLI.CleanupPayload?
+        Task.detached {
+            let (p, _) = await AgentCLI.executeCleanup(dryRun: false, fromStdin: true, stdinData: midCliJSON, home: midCliHome.path)
+            midCliPayload = p
+            sem.signal()
+        }
+        sem.wait()
+        check("cleanup --from-stdin rejects intermediate symlink Library/Caches -> Caches.real",
+              (midCliPayload?.stdinCandidates.isEmpty == true)
+              && midCliPayload?.rejected.count == 1
+              && (midCliPayload?.execution?.deletedFiles ?? 99) == 0
+              && fm.fileExists(atPath: midCliKeep.path),
+              "accepted=\(midCliPayload?.stdinCandidates.count ?? -1) rejected=\(midCliPayload?.rejected ?? [])")
 
         // 6. Headless subprocess invocation (zero GUI window crash)
         let cliProc = Process()

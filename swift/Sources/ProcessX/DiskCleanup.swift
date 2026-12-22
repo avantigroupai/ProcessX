@@ -337,7 +337,7 @@ enum DiskCleanupEngine {
 
     // MARK: - Target Catalog
 
-    /// Exact canonical relative paths under `home` that Emergency Cleanup may ever scan or unlink.
+    /// Exact canonical relative paths under `home` that Emergency Cleanup's built-in catalog scans.
     private static let allowedCleanupRelatives: Set<String> = [
         ".cargo/registry/cache",
         ".cargo/git/db",
@@ -355,6 +355,85 @@ enum DiskCleanupEngine {
         ".cache/puppeteer",
         "Library/Caches/ms-playwright",
     ]
+
+    /// Resolve `dirPath` to `(baseHome, relative)` under `home` without traversing
+    /// symlinks inside `home`. Handles macOS system prefix links on `home` itself
+    /// (e.g. `/var/folders/...` vs `/private/var/folders/...`).
+    private static func relativeUnderHome(dirPath: String, home: String) -> (baseHome: String, relative: String)? {
+        let lexHome = lexicalPath(home)
+        let lexFull = lexicalPath(dirPath)
+        let lexPrefix = lexHome == "/" ? "/" : lexHome + "/"
+        let baseHome: String
+        let relative: String
+        if lexFull.hasPrefix(lexPrefix) {
+            baseHome = lexHome
+            relative = String(lexFull.dropFirst(lexPrefix.count))
+        } else {
+            let canonHome = URL(fileURLWithPath: lexHome).resolvingSymlinksInPath().path
+            let canonPrefix = canonHome == "/" ? "/" : canonHome + "/"
+            guard lexFull.hasPrefix(canonPrefix) else { return nil }
+            baseHome = canonHome
+            relative = String(lexFull.dropFirst(canonPrefix.count))
+        }
+        let parts = relative.split(separator: "/").map(String.init)
+        guard !parts.isEmpty,
+              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+        return (baseHome, parts.joined(separator: "/"))
+    }
+
+    /// True when `relative` under `home` is an allowed cache cleanup root: either one
+    /// of the 15 canonical built-in cleanup targets (or a subpath inside one), or a
+    /// specific child cache directory under `Library/Caches/<entry>` or `.cache/<entry>`
+    /// (as piped from `diskx scan --json` / `asys dev-scan --json`). Never allows
+    /// `Library/Caches` or `.cache` as a whole, and never allows non-cache trees such as
+    /// `workspace/uv`, `Library/Application Support/...`, or `Library/Preferences/...`.
+    private static func isAllowedCleanupRelative(_ relative: String) -> Bool {
+        let parts = relative.split(separator: "/").map(String.init)
+        guard !parts.isEmpty,
+              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return false }
+        let lowerParts = parts.map { $0.lowercased() }
+        let lowerJoined = lowerParts.joined(separator: "/")
+        for allowed in allowedCleanupRelatives {
+            let la = allowed.lowercased()
+            if lowerJoined == la || lowerJoined.hasPrefix(la + "/") {
+                return true
+            }
+        }
+        if lowerParts.count >= 3 && lowerParts[0] == "library" && lowerParts[1] == "caches" {
+            return true
+        }
+        if lowerParts.count >= 2 && lowerParts[0] == ".cache" {
+            return true
+        }
+        return false
+    }
+
+    /// Validate an external cleanup candidate (e.g. `cleanup --from-stdin`). Returns
+    /// `nil` when safe to measure/clean, or a human-readable rejection reason when
+    /// any leaf/intermediate symlink, hard denylist rule, or non-cache root is hit.
+    static func cleanupRejectionReason(for rawPath: String, home: String = NSHomeDirectory()) -> String? {
+        if isSymlink(rawPath) {
+            return "symlink rejected"
+        }
+        if let (baseHome, relative) = relativeUnderHome(dirPath: rawPath, home: home) {
+            if hasSymlinkUnderHome(homePath: baseHome, relative: relative) {
+                return "symlink rejected"
+            }
+            guard isPathAllowed(rawPath, home: baseHome, followSymlinks: false),
+                  isPathAllowed(rawPath, home: home, followSymlinks: true) else {
+                return "blocked by DiskCleanup safety denylist"
+            }
+            guard isAllowedCleanupRelative(relative) else {
+                return "blocked: outside allowed cache roots"
+            }
+            return nil
+        }
+        if !isPathAllowed(rawPath, home: home, followSymlinks: false)
+            || !isPathAllowed(rawPath, home: home, followSymlinks: true) {
+            return "blocked by DiskCleanup safety denylist"
+        }
+        return "blocked: outside allowed cache roots"
+    }
 
     /// True when any existing component of `relative` under `homePath` is a symlink
     /// (or cannot be inspected cleanly). Non-existent trailing components return false
@@ -660,25 +739,12 @@ enum DiskCleanupEngine {
 
     /// Directory fd for an allowlisted cleanup root. -1 when any component under
     /// `home` is a symlink, `dirPath` is not lexically inside `home`, or the
-    /// relative path is not one of the canonical cleanup cache roots.
+    /// relative path is not an allowed cache cleanup root.
     private static func openCleanupRoot(dirPath: String, home: String) -> Int32 {
-        let lexHome = lexicalPath(home)
-        let lexFull = lexicalPath(dirPath)
-        let lexPrefix = lexHome == "/" ? "/" : lexHome + "/"
-        let relative: String
-        if lexFull.hasPrefix(lexPrefix) {
-            relative = String(lexFull.dropFirst(lexPrefix.count))
-        } else {
-            let canonHome = URL(fileURLWithPath: lexHome).resolvingSymlinksInPath().path
-            let canonPrefix = canonHome == "/" ? "/" : canonHome + "/"
-            guard lexFull.hasPrefix(canonPrefix) else { return -1 }
-            relative = String(lexFull.dropFirst(canonPrefix.count))
-        }
-        let parts = relative.split(separator: "/").map(String.init)
-        guard !parts.isEmpty,
-              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
-              allowedCleanupRelatives.contains(relative) else { return -1 }
-        let homeFD = Darwin.open(lexHome, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard let (baseHome, relative) = relativeUnderHome(dirPath: dirPath, home: home),
+              isAllowedCleanupRelative(relative),
+              !hasSymlinkUnderHome(homePath: baseHome, relative: relative) else { return -1 }
+        let homeFD = Darwin.open(baseHome, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard homeFD >= 0 else { return -1 }
         defer { Darwin.close(homeFD) }
         // `O_NOFOLLOW | O_NOFOLLOW_ANY` is EINVAL. `O_NOFOLLOW_ANY` already
