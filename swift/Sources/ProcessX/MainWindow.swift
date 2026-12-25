@@ -900,11 +900,15 @@ struct BigGroupRow: View {
                         .buttonStyle(.glassProminent)
                         .font(.system(size: UI.caption))
                         .help("Stop suspending \(group.name) — runs at full speed again. Right-click to adjust cap percentage.")
+                        .accessibilityLabel("Uncap \(group.name)")
                         .contextMenu {
                             ForEach(Monitor.capChoices, id: \.self) { pct in
                                 Button("Change to \(Int(pct))% of a core") { requestCap(pct) }
                             }
                         }
+                } else if let refusal = monitor.capRefusal(group),
+                          Policy.capControl(groupName: group.name, refusal: refusal, capped: false).kind == .disabledTerminal {
+                    disabledCap(refusal)
                 } else {
                     capMenu
                 }
@@ -981,7 +985,43 @@ struct BigGroupRow: View {
               ?? "Hard CPU cap — holds \(group.name) under a set percentage by suspending and resuming it. Stricter than Slow down, and blunter: a suspended app can't respond until it's resumed.")
     }
 
+    /// Grey, disabled Cap. The button itself does not take a click, so the
+    /// reason lives on an enabled info control beside it, on the container's
+    /// help, and on the accessibility label. A stale action still goes through
+    /// `requestCap`, which repeats the warning.
+    private func disabledCap(_ refusal: String) -> some View {
+        let help = "Can't cap \(group.name) — \(refusal)"
+        return HStack(spacing: 4) {
+            Button("Cap") {}
+                .buttonStyle(.glass)
+                .foregroundStyle(.secondary)
+                .disabled(true)
+                .font(.system(size: UI.caption))
+                .accessibilityLabel("Cap unavailable for \(group.name)")
+                .accessibilityValue(refusal)
+                .accessibilityHint("Suspending a process with a controlling terminal can interrupt the shell and terminal input.")
+            Button {
+                monitor.lastMessage = help
+            } label: {
+                Image(systemName: "info.circle")
+                    .font(.system(size: UI.caption))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Why Cap is unavailable for \(group.name)")
+            .accessibilityHint(refusal)
+            .help(help)
+        }
+        .help(help)
+        .accessibilityElement(children: .contain)
+    }
+
     private func requestCap(_ pct: Double) {
+        if let why = monitor.computeCapRefusal(group) {
+            monitor.lastMessage = "Can't cap \(group.name) — \(why)"
+            pendingCap = nil
+            return
+        }
         if monitor.capAcknowledged { monitor.setCap(group, percent: pct) } else { pendingCap = pct }
     }
 

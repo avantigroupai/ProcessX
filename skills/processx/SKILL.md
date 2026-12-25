@@ -23,6 +23,9 @@ ProcessX status --json [--limit 15] [--sort cpu|mem]
 ProcessX slow <app-or-pid> --json
 ProcessX unslow <app-or-pid> --json
 
+# 2b. Hard-cap preflight. Reports the kernel gate and never signals.
+ProcessX cap <app-or-pid> --json
+
 # 3. Build-guarded disk cleanup (defaults to --dry-run; --apply required to delete)
 ProcessX cleanup --dry-run --json
 ProcessX cleanup --apply --json
@@ -33,7 +36,7 @@ diskx scan --json | ProcessX cleanup --from-stdin --apply --json
 
 # 5. Line-oriented JSON REPL with session tracking and one-command undo
 ProcessX repl --json
-# Commands inside REPL: status | slow <target> | unslow <target> | cleanup [--apply] | undo | session | quit
+# Commands inside REPL: status | slow <target> | unslow <target> | cap <target> | cleanup [--apply] | undo | session | quit
 ```
 
 ## `--json` Response Schemas (`schemaVersion: 1`)
@@ -66,7 +69,8 @@ ProcessX repl --json
     {
       "pid": 1234, "ppid": 1, "name": "node", "path": "/opt/homebrew/bin/node",
       "group": "node", "cpuPct": 95.2, "rssBytes": 536870912, "priority": 31,
-      "isSlowed": false, "isProtected": false
+      "isSlowed": false, "isProtected": false,
+      "controllingTerminal": "absent", "hardCapRefusal": null
     }
   ]
 }
@@ -123,3 +127,4 @@ When `--apply` is passed, `execution` contains `beforeFreeBytes`, `afterFreeByte
 3. **Safe-by-Default Cleanup**: `cleanup` defaults to `--dry-run` unless `--apply` is explicitly passed.
 4. **Denylist + `O_NOFOLLOW_ANY` (`DiskCleanup.swift`)**: Unconditionally rejects AI agent logs/state (`~/.claude`, `~/.codex`, `~/.grok`, `orca`, `~/Library/Application Support/{Claude,Cursor,Codex}`), source repos (`.git`, `node_modules`), `~/.ssh`, `.env`, `~/Documents`, `~/Desktop`, and symlinks. Deletions open roots with `openat(..., O_NOFOLLOW_ANY)` and unlink via `unlinkat`.
 5. **Active Build Guards**: Protects Rust incremental targets when `cargo`/`rustc`/`rust-analyzer` is running, and Xcode `DerivedData`/`CoreSimulator` when `xcodebuild`/`swiftc`/`swift-frontend` is running.
+6. **Controlling-terminal hard cap**: `cap` only reports the gate. It never sends SIGSTOP or SIGCONT. A process with a controlling terminal, or one whose terminal could not be read, is refused. `slow` of a job that has a controlling terminal stays allowed when Slow Down is safe. Shells, terminals, and terminal helpers stay protected either way.

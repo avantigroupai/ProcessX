@@ -446,8 +446,8 @@ enum SelfTest {
 
         print("\n[cap] real SIGSTOP/SIGCONT duty cycle against our own child")
 
-        func burner() -> Process {
-            let p = Process()
+        func burner() -> DetachedProcess {
+            let p = DetachedProcess()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/yes")
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
@@ -608,7 +608,8 @@ enum SelfTest {
             // terminal that makes it part of the frontmost terminal *session*, which
             // is exactly what a cap must refuse. Spawn through a shell that exits, so
             // the burner is reparented to launchd and lands in a background group.
-            let spawn = Process()
+            // SETSID so that background `yes` has no controlling terminal either.
+            let spawn = DetachedProcess()
             spawn.executableURL = URL(fileURLWithPath: "/bin/sh")
             spawn.arguments = ["-c", "/usr/bin/yes > /dev/null 2>&1 & echo $!"]
             let pipe = Pipe()
@@ -764,9 +765,11 @@ enum SelfTest {
             let rejectedCaps = AsysBridge.readActiveCaps()
             check("asys drops empty and flag labels from cap-status.json", rejectedCaps.isEmpty)
 
-            let sleeper = Process()
+            let sleeper = DetachedProcess()
             sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
             sleeper.arguments = ["30"]
+            sleeper.standardOutput = FileHandle.nullDevice
+            sleeper.standardError = FileHandle.nullDevice
             try sleeper.run()
             let spid = sleeper.processIdentifier
             _ = kill(spid, SIGSTOP)
@@ -919,11 +922,11 @@ enum SelfTest {
         print("\n[quit] real SIGTERM / SIGKILL round-trips against our own children")
         /// Foundation reaps its own children, so `isRunning` settles where a bare
         /// path read can still be looking at a zombie.
-        func gone(_ p: Process, _ pid: pid_t, _ path: String) -> Bool {
+        func gone(_ p: SpawnedChild, _ pid: pid_t, _ path: String) -> Bool {
             !p.isRunning || Quit.hasExited(pid: pid, path: path)
         }
         @discardableResult
-        func waitGone(_ p: Process, _ pid: pid_t, _ path: String, _ limit: Double = 5) -> Double {
+        func waitGone(_ p: SpawnedChild, _ pid: pid_t, _ path: String, _ limit: Double = 5) -> Double {
             var waited = 0.0
             while !gone(p, pid, path), waited < limit { Thread.sleep(forTimeInterval: 0.1); waited += 0.1 }
             return waited
@@ -972,7 +975,7 @@ enum SelfTest {
         }
 
         // And the reason Force Quit exists at all.
-        let stubborn = Process()
+        let stubborn = DetachedProcess()
         stubborn.executableURL = URL(fileURLWithPath: "/bin/sh")
         stubborn.arguments = ["-c", "trap '' TERM; while :; do sleep 0.2; done"]
         stubborn.standardOutput = FileHandle.nullDevice
@@ -1000,7 +1003,7 @@ enum SelfTest {
 
             // Detached from our own tree (see the cap test): a child of this
             // process shares our group, and our group is one quit must refuse.
-            let spawn = Process()
+            let spawn = DetachedProcess()
             spawn.executableURL = URL(fileURLWithPath: "/bin/sh")
             spawn.arguments = ["-c", "/usr/bin/yes > /dev/null 2>&1 & echo $!"]
             let pipe = Pipe()
@@ -1293,7 +1296,7 @@ enum SelfTest {
             // this process would land inside the frontmost terminal's CLI session
             // (`isFront` would then wrongly exclude it), so it's reparented to
             // launchd via a shell that exits immediately.
-            let spawn = Process()
+            let spawn = DetachedProcess()
             spawn.executableURL = URL(fileURLWithPath: "/bin/sh")
             // Four `yes` in one group: the alert is decided on *group* CPU, and on a
             // heavily loaded Mac a single `yes` can get well under 25 % of a core
@@ -1822,9 +1825,11 @@ enum SelfTest {
         }
 
         // 2. slow / unslow round-trip on real child process
-        let child = Process()
+        let child = DetachedProcess()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")
         child.arguments = ["30"]
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
         do {
             try child.run()
             let pid = child.processIdentifier

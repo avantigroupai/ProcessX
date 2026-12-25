@@ -112,6 +112,12 @@ caps) live in `policy.json` and are loaded by the Node server under `lib/`.
   never the foreground app, never system, media or call apps, never terminals or
   shells, never a job your shell is managing (a hard stop would make zsh/bash
   report it as suspended and hand it to `fg`/`bg`; use Slow Down for those),
+  never a process the kernel says has a controlling terminal (a background job
+  and a job whose stdout was redirected still have one; suspending it can
+  interrupt the shell and terminal input — that Cap control is grey and
+  disabled, with the reason beside it; Slow Down stays available when it is
+  safe, and Uncap stays available; a process that has dropped its controlling
+  terminal can still be capped),
   never a process something else already suspended, paused instantly
   when you bring the app to the front (and back on once it leaves), and shown
   behind a one-time explainer.

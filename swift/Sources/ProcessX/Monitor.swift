@@ -293,6 +293,12 @@ final class Monitor: ObservableObject {
                 if let self { self.caps = self.capper.snapshot() }
             }
         }
+        capper.onHardCapRefusal = { [weak self] message in
+            MainActor.assumeIsolated {
+                self?.lastMessage = message
+                if let self { self.caps = self.capper.snapshot() }
+            }
+        }
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -834,8 +840,20 @@ final class Monitor: ObservableObject {
         capper.set(key: g.key, name: g.name, percent: percent, targets: targets)
         caps = capper.snapshot()
         refusalMemo.removeValue(forKey: g.key)
-        lastMessage = "\(g.name) capped at \(Int(percent))% of a core "
+        let skippedTerminal = g.procs.filter {
+            ControllingTerminal.isTerminalRefusal(
+                Policy.capIneligibleReason($0, myUID: myUID, selfPID: selfPID,
+                                           alreadyCapped: ours.contains($0.pid),
+                                           byPID: model.byPID)
+            )
+        }
+        var message = "\(g.name) capped at \(Int(percent))% of a core "
             + "(\(targets.count) process\(targets.count == 1 ? "" : "es"), suspended and resumed in turn)"
+        if !skippedTerminal.isEmpty {
+            message += ". Left \(skippedTerminal.count) with a controlling terminal running — "
+                + "suspending them can interrupt the shell and terminal input"
+        }
+        lastMessage = message
     }
 
     func clearCap(_ g: ProcGroup) { clearCap(key: g.key, name: g.name) }
@@ -1221,7 +1239,8 @@ final class Monitor: ObservableObject {
             // again on the very next tick.
             alertCooldownUntil[g.key] = Date().addingTimeInterval(alertCooldown)
             Audit.log("ALERT    key=\(g.key) name=\(g.name) cpu=\(String(format: "%.1f", g.cpu))")
-            alerter?.alert(key: g.key, name: g.name, cpuPercent: g.cpu, offerCap: capRefusal(g) == nil)
+            alerter?.alert(key: g.key, name: g.name, cpuPercent: g.cpu,
+                           offerCap: capRefusal(g) == nil, capRefusal: capRefusal(g))
         }
     }
 
@@ -1242,9 +1261,12 @@ final class Monitor: ObservableObject {
     /// already spelled out how a cap differs from Slow down before the user
     /// picked it, so this counts as the one-time explainer having been shown.
     func capFromAlert(key: String) {
-        guard let g = model.group(for: key) else { return }
-        guard computeCapRefusal(g) == nil else {
-            lastMessage = "Couldn't cap \(g.name) — it changed before you answered"
+        guard let g = model.group(for: key) else {
+            lastMessage = "Couldn't cap — that process is gone, so nothing was suspended"
+            return
+        }
+        if let why = computeCapRefusal(g) {
+            lastMessage = "Can't cap \(g.name) — \(why)"
             return
         }
         capAcknowledged = true

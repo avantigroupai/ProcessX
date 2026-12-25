@@ -160,6 +160,15 @@ enum Policy {
         return nil
     }
 
+    /// Slow Down is the safe alternative to a hard cap when it would not lag
+    /// the session the user is typing in. The shell, the terminal emulator,
+    /// and a terminal helper are not that alternative.
+    static func slowDownIsSafe(_ p: ProcSample, myUID: uid_t, selfPID: pid_t) -> Bool {
+        if isInteractiveSessionBinary(p) { return false }
+        if ineligibleReason(p, manual: true, myUID: myUID, selfPID: selfPID) != nil { return false }
+        return true
+    }
+
     private static func slowDownMessage(_ holder: String) -> String {
         "it's a job of \(holder) in your terminal — a hard cap would make \(holder) "
             + "suspend it. Use Slow Down instead"
@@ -238,10 +247,57 @@ enum Policy {
         if isNeverHardCap(p.name) || isNeverHardCap(p.path) {
             return "suspending it would freeze the session you'd undo it from"
         }
+        // Controlling terminal, independent of the ancestry walk above and of
+        // the name lists. A job with no shell in its parent chain is still
+        // refused when the kernel says it has a controlling tty. Unknown is
+        // refused too: a hard stop with no answer is not a safe stop.
+        if let why = ControllingTerminal.explanation(
+            state: p.controllingTerminal,
+            offerSlowDown: slowDownIsSafe(p, myUID: myUID, selfPID: selfPID)
+        ) {
+            return why
+        }
         if let holder = sessionHolderAncestor(of: p, byPID: byPID) {
             return slowDownMessage(strippedBase(holder.path))
         }
         if !alreadyCapped && p.isStopped { return "already suspended by something else" }
         return nil
+    }
+
+    /// How the Cap control should look. Uncap stays available even when the
+    /// target has a controlling terminal, so a hold can still be released.
+    struct CapControl: Equatable {
+        enum Kind: Equatable {
+            case enabled
+            case disabledTerminal
+            case disabledOther
+            case uncap
+        }
+        var kind: Kind
+        var explanation: String?
+        /// True when the explanation tells the user Slow Down is safe.
+        var offerSlowDown: Bool
+        var accessibilityLabel: String
+    }
+
+    static func capControl(groupName: String, refusal: String?, capped: Bool) -> CapControl {
+        if capped {
+            return CapControl(kind: .uncap, explanation: nil, offerSlowDown: false,
+                              accessibilityLabel: "Uncap \(groupName)")
+        }
+        guard let refusal else {
+            return CapControl(kind: .enabled, explanation: nil, offerSlowDown: false,
+                              accessibilityLabel: "Cap \(groupName)")
+        }
+        let terminal = ControllingTerminal.isTerminalRefusal(refusal)
+        let offer = refusal.contains("Slow Down")
+        return CapControl(
+            kind: terminal ? .disabledTerminal : .disabledOther,
+            explanation: refusal,
+            offerSlowDown: offer,
+            accessibilityLabel: terminal
+                ? "Cap unavailable for \(groupName). \(refusal)"
+                : "Cap unavailable for \(groupName). \(refusal)"
+        )
     }
 }

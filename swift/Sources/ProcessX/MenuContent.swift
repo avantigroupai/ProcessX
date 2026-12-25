@@ -236,6 +236,16 @@ struct GroupRow: View {
     private var ourThrottled: Int { group.throttledByUs }
     private var capRecord: CapRecord? { monitor.cap(forKey: group.key) }
 
+    /// Menu-bar rows don't have room for a second Cap button. When Cap is
+    /// refused because of a controlling terminal, the name carries the reason
+    /// so the detached popover still explains it. Uncap stays a real button.
+    private var menuCapHelp: String? {
+        guard capRecord == nil,
+              let why = monitor.capRefusal(group),
+              ControllingTerminal.isTerminalRefusal(why) else { return nil }
+        return "Cap is off for \(group.name) — \(why)"
+    }
+
     var body: some View {
         MenuColumn {
             FixedHeight(height: headerHeight) { header }
@@ -271,7 +281,13 @@ struct GroupRow: View {
             .disabled(group.count <= 1)
 
             Image.glyph(icon).font(.system(size: ms(10))).foregroundStyle(.secondary).frame(width: ms(12))
-            Text(group.name).font(.system(size: ms(12), weight: .medium)).lineLimit(1)
+            if let help = menuCapHelp {
+                Text(group.name).font(.system(size: ms(12), weight: .medium)).lineLimit(1)
+                    .help(help)
+                    .accessibilityLabel("\(group.name). \(help)")
+            } else {
+                Text(group.name).font(.system(size: ms(12), weight: .medium)).lineLimit(1)
+            }
             if group.count > 1 {
                 Text("×\(group.count)").font(.system(size: ms(10))).foregroundStyle(.secondary)
             }

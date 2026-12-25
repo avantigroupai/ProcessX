@@ -73,6 +73,11 @@ enum AgentCLI {
         let priority: Int32
         let isSlowed: Bool
         let isProtected: Bool
+        /// `present`, `absent`, or `unknown` — the kernel controlling terminal.
+        let controllingTerminal: String
+        /// Why a hard cap must not SIGSTOP this process, or nil when the
+        /// sampled policy allows it. The signal path re-reads the kernel.
+        let hardCapRefusal: String?
     }
 
     struct StatusPayload: Codable {
@@ -201,7 +206,7 @@ enum AgentCLI {
     // MARK: - Subcommand Entrypoint
 
     private static let subcommands: Set<String> = [
-        "status", "slow", "unslow", "cleanup", "repl", "help", "--help", "-h"
+        "status", "slow", "unslow", "cap", "cleanup", "repl", "help", "--help", "-h"
     ]
 
     /// Returns `true` (and exits) if `args` invokes a headless CLI subcommand.
@@ -251,6 +256,13 @@ enum AgentCLI {
                 return 1
             }
             return runThrottleCommand(target: target, slow: false, json: wantsJSON)
+
+        case "cap":
+            guard let target = firstPositional(in: rest) else {
+                emitError("Missing <app-or-pid> target for 'cap'.", json: wantsJSON)
+                return 1
+            }
+            return runCapReport(target: target, json: wantsJSON)
 
         case "cleanup":
             let dryRun = rest.contains("--dry-run") || !rest.contains("--apply")
@@ -324,10 +336,12 @@ enum AgentCLI {
             sortedProcs = procs.sorted { $0.cpuPct > $1.cpuPct }
         }
 
+        let byPID = Dictionary(procs.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         let top = sortedProcs.prefix(limit).map { p -> ProcessInfoPayload in
             let groupName = Grouping.appName(of: p.path) ?? p.name
             let isProtected = Policy.isInteractiveSessionBinary(p)
                 || Policy.ineligibleReason(p, manual: true, myUID: myUID, selfPID: selfPID) != nil
+            let refusal = Policy.capIneligibleReason(p, myUID: myUID, selfPID: selfPID, byPID: byPID)
             return ProcessInfoPayload(
                 pid: p.pid,
                 ppid: p.ppid,
@@ -338,7 +352,9 @@ enum AgentCLI {
                 rssBytes: p.rss,
                 priority: p.priority,
                 isSlowed: p.priority <= Sampler.bgBand,
-                isProtected: isProtected
+                isProtected: isProtected,
+                controllingTerminal: Self.terminalLabel(p.controllingTerminal),
+                hardCapRefusal: refusal
             )
         }
 
@@ -863,7 +879,7 @@ enum AgentCLI {
     private static func runREPL(json: Bool) -> Int32 {
         let session = REPLSession()
         if !json {
-            print("ProcessX REPL (type 'help', 'status', 'slow <target>', 'unslow <target>', 'cleanup', 'undo', 'session', 'quit')")
+            print("ProcessX REPL (type 'help', 'status', 'slow <target>', 'unslow <target>', 'cap <target>', 'cleanup', 'undo', 'session', 'quit')")
         }
         while let line = readLine() {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -884,7 +900,7 @@ enum AgentCLI {
 
             case "help":
                 printJSON([
-                    "commands": ["status", "slow <app-or-pid>", "unslow <app-or-pid>", "cleanup [--apply]", "undo", "session", "quit"]
+                    "commands": ["status", "slow <app-or-pid>", "unslow <app-or-pid>", "cap <app-or-pid>", "cleanup [--apply]", "undo", "session", "quit"]
                 ], compact: true)
 
             case "status":
@@ -903,6 +919,17 @@ enum AgentCLI {
                 case .failure(let e):
                     printJSON(ErrorPayload(schemaVersion: schemaVersion, error: e.message), compact: true)
                 }
+
+            case "cap":
+                guard let target = rest.first else {
+                    printJSON(ErrorPayload(schemaVersion: schemaVersion, error: "Usage: cap <app-or-pid>"), compact: true)
+                    continue
+                }
+                guard let report = hardCapReport(target: target) else {
+                    printJSON(ErrorPayload(schemaVersion: schemaVersion, error: "No matching process for cap target '\(target)'."), compact: true)
+                    continue
+                }
+                printJSON(report, compact: true)
 
             case "unslow":
                 guard let target = rest.first else {
@@ -1041,6 +1068,112 @@ enum AgentCLI {
         }
     }
 
+    struct HardCapTargetReport: Codable, Equatable {
+        let pid: Int32
+        let name: String
+        let path: String
+        let controllingTerminal: String
+        let refused: Bool
+        let reason: String?
+        let offerSlowDown: Bool
+        /// The CLI never sends SIGSTOP or SIGCONT. The app's duty cycle is the
+        /// only hard-cap path, and it uses this same gate.
+        let signaled: Bool
+    }
+
+    struct HardCapReport: Codable {
+        let schemaVersion: Int
+        let action: String
+        let target: String
+        let applied: Bool
+        let signaled: Bool
+        let results: [HardCapTargetReport]
+    }
+
+    /// Live hard-cap decision for one sampled process. The kernel read wins
+    /// over the sample when they disagree, and unknown refuses.
+    static func hardCapTargetReport(_ p: ProcSample, byPID: [pid_t: ProcSample]) -> HardCapTargetReport {
+        let myUID = getuid()
+        let selfPID = getpid()
+        let live = ControllingTerminal.decision(pid: p.pid, path: p.path,
+                                                startedAtSec: p.startedAt, startedAtUsec: p.startedAtUsec)
+        let offer = Policy.slowDownIsSafe(p, myUID: myUID, selfPID: selfPID)
+        let sampled = Policy.capIneligibleReason(p, myUID: myUID, selfPID: selfPID, byPID: byPID)
+        let reason: String?
+        switch live {
+        case .allow:
+            reason = sampled
+        case .refuseTerminal:
+            reason = ControllingTerminal.explanation(state: .present, offerSlowDown: offer)
+                ?? sampled
+        case .refuseUnknown:
+            reason = ControllingTerminal.explanation(state: .unknown, offerSlowDown: offer)
+                ?? sampled
+                ?? "its controlling terminal could not be confirmed, so a hard cap stays off"
+        case .refuseIdentity:
+            reason = sampled
+                ?? "that pid no longer names the same process, so nothing was signalled"
+        }
+        let label: String
+        switch live {
+        case .allow: label = terminalLabel(p.controllingTerminal)
+        case .refuseTerminal: label = "present"
+        case .refuseUnknown: label = "unknown"
+        case .refuseIdentity: label = "unknown"
+        }
+        return HardCapTargetReport(
+            pid: p.pid, name: p.name, path: p.path,
+            controllingTerminal: label,
+            refused: reason != nil,
+            reason: reason,
+            offerSlowDown: offer && (reason?.contains("Slow Down") == true),
+            signaled: false
+        )
+    }
+
+    static func hardCapReport(target: String) -> HardCapReport? {
+        let sampler = Sampler()
+        let procs = sampler.sample()
+        let matches = resolveTargets(target, in: procs)
+        guard !matches.isEmpty else { return nil }
+        let byPID = Dictionary(procs.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        return HardCapReport(
+            schemaVersion: schemaVersion,
+            action: "cap",
+            target: target,
+            applied: false,
+            signaled: false,
+            results: matches.map { hardCapTargetReport($0, byPID: byPID) }
+        )
+    }
+
+    private static func runCapReport(target: String, json: Bool) -> Int32 {
+        guard let report = hardCapReport(target: target) else {
+            emitError("No matching process for cap target '\(target)'.", json: json)
+            return 1
+        }
+        if json {
+            printJSON(report)
+        } else {
+            for row in report.results {
+                if let reason = row.reason {
+                    print("Can't cap \(row.name) (\(row.pid)) — \(reason)")
+                } else {
+                    print("\(row.name) (\(row.pid)) has no controlling terminal and may be capped from the ProcessX window. The CLI does not send signals.")
+                }
+            }
+        }
+        return report.results.contains { $0.refused } ? 1 : 0
+    }
+
+    private static func terminalLabel(_ state: ControllingTerminal.State) -> String {
+        switch state {
+        case .present: return "present"
+        case .absent: return "absent"
+        case .unknown: return "unknown"
+        }
+    }
+
     private static func printHelp() {
         print("""
         ProcessX CLI (headless --json agent interface)
@@ -1049,9 +1182,14 @@ enum AgentCLI {
           ProcessX status [--json] [--limit N] [--sort cpu|mem]
           ProcessX slow <app-or-pid> [--json]
           ProcessX unslow <app-or-pid> [--json]
+          ProcessX cap <app-or-pid> [--json]
           ProcessX cleanup [--dry-run] [--apply] [--from-stdin] [--json]
           ProcessX repl [--json]
           ProcessX --selftest | --selfcost | --help
+
+        cap reports the hard-cap gate and never sends SIGSTOP or SIGCONT.
+        A process with a controlling terminal is refused. Slow Down remains
+        the CLI's throttle (`slow`) when that is safe.
         """)
     }
 }

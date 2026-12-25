@@ -19,6 +19,12 @@ struct ProcSample {
     /// start time is the pair that actually names a process.
     var startedAt: UInt64 = 0
     var startedAtUsec: UInt64 = 0
+    /// Kernel controlling terminal at sample time. `.absent` is the default so
+    /// a synthetic row that never asked the kernel is not treated as a tty.
+    /// The signal path does not trust this: it re-reads `proc_bsdinfo`
+    /// immediately before SIGSTOP. A sample only exists when that read
+    /// succeeded, so Sampler never stores `.unknown`.
+    var controllingTerminal: ControllingTerminal.State = .absent
     var groupKey: String = ""
     /// % of a GPU sample window this process's threads used, as last reported
     /// by the privileged GPU helper. 0 unless GPU tracking is turned on and
@@ -185,7 +191,8 @@ final class Sampler {
                 cpuPct: pct,
                 isStopped: info.pbsd.pbi_status == Self.stoppedStatus,
                 startedAt: sec,
-                startedAtUsec: usec
+                startedAtUsec: usec,
+                controllingTerminal: ControllingTerminal.state(of: info.pbsd)
             ))
         }
 

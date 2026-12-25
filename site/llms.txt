@@ -70,7 +70,14 @@ Visual Studio Code, Zed, Ghostty, Alacritty, WezTerm, Kitty, Warp, or Orca
 when an interactive shell or a terminal helper (iTermServer, orca-terminal-host,
 login, tmux, screen) sits above it. QuickFast, Auto-tame, and Slow Down skip
 the shell and the terminal itself. A standalone app with no shell ancestor can
-still be hard-capped.
+still be hard-capped, unless the kernel says it has a controlling terminal.
+That check is `proc_bsdinfo` (`PROC_FLAG_CTTY`, `PROC_FLAG_CONTROLT`, `e_tdev`),
+not stdio, not the foreground process group, and not the process name. A
+background job and a job with stdout redirected are still refused. Unknown is
+refused too. The Cap control is grey and disabled for that row, with the
+reason available beside it. Slow Down remains the alternative when it is safe,
+and Uncap stays available. A process that has called `setsid` and has no
+controlling terminal can still be capped.
 
 Crash safety has four layers (1.2.10):
 1. The pid record is written before the first SIGSTOP, and no record means no cap.
