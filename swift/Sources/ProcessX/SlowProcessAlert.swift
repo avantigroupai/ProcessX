@@ -11,6 +11,7 @@ import UserNotifications
 @MainActor
 final class SlowProcessAlerter: NSObject, UNUserNotificationCenterDelegate {
     private static let category = "SLOW_OR_CAP"
+    private static let categorySlowOnly = "SLOW_ONLY"
     private static let actionSlow = "SLOW_DOWN"
     private static let actionCap = "CAP"
 
@@ -22,16 +23,18 @@ final class SlowProcessAlerter: NSObject, UNUserNotificationCenterDelegate {
         UNUserNotificationCenter.current().delegate = self
         let slow = UNNotificationAction(identifier: Self.actionSlow, title: "Slow Down", options: [])
         let cap = UNNotificationAction(identifier: Self.actionCap, title: "Cap", options: [.destructive])
-        let category = UNNotificationCategory(identifier: Self.category, actions: [slow, cap],
+        let both = UNNotificationCategory(identifier: Self.category, actions: [slow, cap],
+                                          intentIdentifiers: [], options: [])
+        let slowOnly = UNNotificationCategory(identifier: Self.categorySlowOnly, actions: [slow],
                                               intentIdentifiers: [], options: [])
-        UNUserNotificationCenter.current().setNotificationCategories([category])
+        UNUserNotificationCenter.current().setNotificationCategories([both, slowOnly])
     }
 
     /// One notification per hot group, offering both mechanisms with the
     /// tradeoff spelled out in the body — this is the only surface the user
     /// sees before choosing, since an action button fires with no app window
     /// open to show anything else.
-    func alert(key: String, name: String, cpuPercent: Double, offerCap: Bool) {
+    func alert(key: String, name: String, cpuPercent: Double, offerCap: Bool, capRefusal: String? = nil) {
         Task {
             let center = UNUserNotificationCenter.current()
             let status = await center.notificationSettings().authorizationStatus
@@ -54,14 +57,16 @@ final class SlowProcessAlerter: NSObject, UNUserNotificationCenterDelegate {
                 capDoes = "Cap holds it to a hard \(Int(Monitor.alertCapPercent))% ceiling by pausing "
                     + "and resuming it — stronger, but it can't respond while paused, so a live "
                     + "connection or a call can stutter or drop."
+            } else if let capRefusal, ControllingTerminal.isTerminalRefusal(capRefusal) {
+                capDoes = "Cap is unavailable — \(capRefusal)"
             } else {
-                capDoes = "It can't be capped right now — nothing in it may be suspended."
+                capDoes = "It can't be capped right now — \(capRefusal ?? "nothing in it may be suspended")."
             }
 
             let content = UNMutableNotificationContent()
             content.title = "\(name) is slowing down your Mac"
             content.body = [intro, slowDoes, capDoes].joined(separator: " ")
-            content.categoryIdentifier = Self.category
+            content.categoryIdentifier = offerCap ? Self.category : Self.categorySlowOnly
             content.userInfo = ["key": key]
             content.sound = .default
 

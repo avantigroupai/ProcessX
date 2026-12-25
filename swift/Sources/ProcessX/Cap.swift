@@ -367,6 +367,9 @@ enum CapEmergency {
 /// `processx-capguard --cap-guardian <parent-pid> <caps.json | @env> [<start-sec> <start-usec>]`
 /// — a second copy of this binary that does nothing but outlive a SIGKILL.
 ///
+/// The helper only SIGCONTs processes this tool left stopped. It has no hard
+/// stop path. A controlling terminal does not block that release.
+///
 /// The shipped app runs it from `Contents/Helpers/processx-capguard`, so its
 /// kernel `p_comm` is `processx-capgua`, not `ProcessX`: `killall -9 ProcessX`
 /// and `pkill -9 ProcessX` match `p_comm` and leave it alone. The list path
@@ -537,6 +540,9 @@ private final class LiveCap {
     /// Set once a recovery-record write failed for this cap, so the user hears
     /// about it once rather than every period.
     var reportedPersistFailure = false
+    /// Set once this cap has told the user a member was left running because
+    /// it has a controlling terminal.
+    var reportedTerminalRefusal = false
     /// The cap's one strict-leeway timer, created once and re-armed for every
     /// duty-cycle edge (no per-edge timer source allocation).
     var timer: DispatchSourceTimer?
@@ -642,6 +648,11 @@ final class Capper: @unchecked Sendable {
     /// recovery record could not be written.
     var onPersistFailure: ((String) -> Void)?
 
+    /// Called on the main queue when a hard stop was refused because the
+    /// target has a controlling terminal, or that fact could not be read.
+    /// Nothing was SIGSTOP'd for that pid.
+    var onHardCapRefusal: ((String) -> Void)?
+
     /// Self-test hook: spawn this executable as the guardian instead of the
     /// bundled helper. Production leaves it nil.
     nonisolated(unsafe) static var guardianExecutableOverride: String?
@@ -699,6 +710,15 @@ final class Capper: @unchecked Sendable {
             c.targets = targets.compactMap { self.admit(c, $0) }
             guard !c.targets.isEmpty else {
                 c.shutdown()
+                if targets.contains(where: {
+                    ControllingTerminal.decision(pid: $0.pid, path: $0.path,
+                                                startedAtSec: $0.startedAtSec,
+                                                startedAtUsec: $0.startedAtUsec) == .refuseTerminal
+                }) {
+                    self.reportHardCapRefusal(
+                        "Can't cap \(name) — \(ControllingTerminal.explanation(state: .present, offerSlowDown: false) ?? "it has a controlling terminal")"
+                    )
+                }
                 return
             }
             self.caps[key] = c
@@ -809,6 +829,11 @@ final class Capper: @unchecked Sendable {
 
     private func reportPersistFailure(_ message: String) {
         guard let cb = onPersistFailure else { return }
+        DispatchQueue.main.async { cb(message) }
+    }
+
+    private func reportHardCapRefusal(_ message: String) {
+        guard let cb = onHardCapRefusal else { return }
         DispatchQueue.main.async { cb(message) }
     }
 
@@ -928,6 +953,14 @@ final class Capper: @unchecked Sendable {
               executablePath(of: t.pid) == t.path else { return nil }
         let sec = UInt64(info.pbi_start_tvsec), usec = UInt64(info.pbi_start_tvusec)
         if t.startedAtSec > 0, sec != t.startedAtSec || usec != t.startedAtUsec { return nil }
+        // Same gate as the signal itself. A controlling terminal, or a read
+        // that failed, never becomes a target. Uncap does not come through here.
+        switch ControllingTerminal.decision(pid: t.pid, path: t.path, startedAtSec: sec, startedAtUsec: usec) {
+        case .allow:
+            break
+        case .refuseTerminal, .refuseUnknown, .refuseIdentity:
+            return nil
+        }
         let verified = CapTarget(pid: t.pid, path: t.path, startedAtSec: sec, startedAtUsec: usec)
         if c.kq >= 0 {
             // kevent64 for registration *and* drain: XNU fixes a kqueue's flavour
@@ -1001,7 +1034,7 @@ final class Capper: @unchecked Sendable {
         guard !exited.isEmpty || !execed.isEmpty else { return }
         execed.subtract(exited)
         // An exit report for a pid we stopped that is, on a second look, still
-        // the admitted process (a spuriouse.flags & (UInt16(EV_EOF) | UInt16(EV_ERROR)) must not strand it.
+        // the admitted process (a spurious EV_EOF or EV_ERROR) must not strand it.
         for pid in exited.union(execed) where c.stoppedByUs.contains(pid) && stillAdmitted(c, pid) {
             _ = kill(pid, SIGCONT)
         }
@@ -1044,15 +1077,28 @@ final class Capper: @unchecked Sendable {
 
     // MARK: duty cycle
 
-    /// SIGSTOP each candidate that is still the same process and was not already
-    /// suspended by someone else. A pid joins `dutyPids` — and so the on-disk
-    /// `stoppedByUs` the guardian reads — before its first SIGSTOP; if that write
-    /// fails, the pid is not stopped. Callers `drain` first.
+    /// SIGSTOP each candidate that is still the same process, has no controlling
+    /// terminal, and was not already suspended by someone else. A pid joins
+    /// `dutyPids` — and so the on-disk `stoppedByUs` the guardian reads — before
+    /// its first SIGSTOP; if that write fails, the pid is not stopped. Callers
+    /// `drain` first.
+    ///
+    /// The controlling-terminal read runs again immediately before each
+    /// SIGSTOP and once more after it. A pid that gained a tty in that window
+    /// is continued, because this cap is the one that stopped it and the
+    /// identity still matches. A reused pid is not signalled.
     private func stopTargets(_ c: LiveCap, _ candidates: [CapTarget]) {
         var toStop: [CapTarget] = []
         var membershipChanged = false
+        var dropTerminal: [pid_t] = []
         for t in candidates {
             guard signallable(c, t) else { continue }
+            switch hardStopDecision(c, t, dropTerminal: &dropTerminal, membershipChanged: &membershipChanged) {
+            case .stop:
+                break
+            case .skip:
+                continue
+            }
             if !c.stoppedByUs.contains(t.pid),
                processStatus(of: t.pid) == Sampler.stoppedStatus {
                 // Already stopped by something else (e.g. lldb): not ours to
@@ -1061,6 +1107,10 @@ final class Capper: @unchecked Sendable {
                 continue
             }
             toStop.append(t)
+        }
+        if !dropTerminal.isEmpty {
+            forget(c, Set(dropTerminal), alive: true)
+            noteTerminalRefusal(c, count: dropTerminal.count)
         }
         let newcomers = toStop.filter { !c.dutyPids.contains($0.pid) }.map(\.pid)
         if !newcomers.isEmpty { c.dutyPids.formUnion(newcomers); membershipChanged = true }
@@ -1077,10 +1127,77 @@ final class Capper: @unchecked Sendable {
         }
         guard !toStop.isEmpty else { return }
         publishEmergency(pending: toStop.map(\.pid))
-        for t in toStop where kill(t.pid, SIGSTOP) == 0 {
-            c.stoppedByUs.insert(t.pid)
+        var lateDrop: [pid_t] = []
+        for t in toStop {
+            // Recheck immediately before the signal.
+            switch hardStopDecision(c, t, dropTerminal: &lateDrop, membershipChanged: &membershipChanged) {
+            case .stop:
+                break
+            case .skip:
+                continue
+            }
+            guard kill(t.pid, SIGSTOP) == 0 else { continue }
+            switch ControllingTerminal.decision(pid: t.pid, path: t.path,
+                                                startedAtSec: t.startedAtSec,
+                                                startedAtUsec: t.startedAtUsec) {
+            case .allow:
+                c.stoppedByUs.insert(t.pid)
+            case .refuseTerminal:
+                _ = kill(t.pid, SIGCONT)
+                c.stoppedByUs.remove(t.pid)
+                c.dutyPids.remove(t.pid)
+                lateDrop.append(t.pid)
+            case .refuseUnknown:
+                // The stop landed but the re-read did not. Keep the hold so the
+                // next successful read can release or continue it. Do not SIGCONT
+                // a pid we can no longer identify.
+                c.stoppedByUs.insert(t.pid)
+            case .refuseIdentity:
+                c.stoppedByUs.remove(t.pid)
+                c.dutyPids.remove(t.pid)
+            }
+        }
+        if !lateDrop.isEmpty {
+            forget(c, Set(lateDrop), alive: true)
+            noteTerminalRefusal(c, count: lateDrop.count)
+            persist()
         }
         publishEmergency()
+    }
+
+    private enum HardStopChoice { case stop, skip }
+
+    /// `.skip` means do not SIGSTOP. A confirmed controlling terminal releases
+    /// a hold this cap owns and is recorded in `dropTerminal`. An unknown read
+    /// or a pid reuse signals nothing and leaves an existing hold for a later
+    /// read that can still prove identity.
+    private func hardStopDecision(_ c: LiveCap, _ t: CapTarget, dropTerminal: inout [pid_t],
+                                  membershipChanged: inout Bool) -> HardStopChoice {
+        switch ControllingTerminal.decision(pid: t.pid, path: t.path,
+                                            startedAtSec: t.startedAtSec,
+                                            startedAtUsec: t.startedAtUsec) {
+        case .allow:
+            return .stop
+        case .refuseTerminal:
+            if c.stoppedByUs.contains(t.pid) {
+                _ = kill(t.pid, SIGCONT)
+            }
+            if c.stoppedByUs.remove(t.pid) != nil { membershipChanged = true }
+            if c.dutyPids.remove(t.pid) != nil { membershipChanged = true }
+            if !dropTerminal.contains(t.pid) { dropTerminal.append(t.pid) }
+            return .skip
+        case .refuseUnknown, .refuseIdentity:
+            return .skip
+        }
+    }
+
+    private func noteTerminalRefusal(_ c: LiveCap, count: Int) {
+        guard count > 0, !c.reportedTerminalRefusal else { return }
+        c.reportedTerminalRefusal = true
+        let why = ControllingTerminal.explanation(state: .present, offerSlowDown: false)
+            ?? "it has a controlling terminal"
+        Audit.log("CAP      key=\(c.key) left \(count) controlling-terminal pid(s) running")
+        reportHardCapRefusal("Can't hard-cap part of \(c.name) — \(why)")
     }
 
     /// Stop the hot set: every pid that matters to the group's CPU. Stopping

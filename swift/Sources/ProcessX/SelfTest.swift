@@ -446,8 +446,8 @@ enum SelfTest {
 
         print("\n[cap] real SIGSTOP/SIGCONT duty cycle against our own child")
 
-        func burner() -> Process {
-            let p = Process()
+        func burner() -> DetachedProcess {
+            let p = DetachedProcess()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/yes")
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
@@ -608,7 +608,8 @@ enum SelfTest {
             // terminal that makes it part of the frontmost terminal *session*, which
             // is exactly what a cap must refuse. Spawn through a shell that exits, so
             // the burner is reparented to launchd and lands in a background group.
-            let spawn = Process()
+            // SETSID so that background `yes` has no controlling terminal either.
+            let spawn = DetachedProcess()
             spawn.executableURL = URL(fileURLWithPath: "/bin/sh")
             spawn.arguments = ["-c", "/usr/bin/yes > /dev/null 2>&1 & echo $!"]
             let pipe = Pipe()
@@ -764,9 +765,11 @@ enum SelfTest {
             let rejectedCaps = AsysBridge.readActiveCaps()
             check("asys drops empty and flag labels from cap-status.json", rejectedCaps.isEmpty)
 
-            let sleeper = Process()
+            let sleeper = DetachedProcess()
             sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
             sleeper.arguments = ["30"]
+            sleeper.standardOutput = FileHandle.nullDevice
+            sleeper.standardError = FileHandle.nullDevice
             try sleeper.run()
             let spid = sleeper.processIdentifier
             _ = kill(spid, SIGSTOP)
@@ -919,11 +922,11 @@ enum SelfTest {
         print("\n[quit] real SIGTERM / SIGKILL round-trips against our own children")
         /// Foundation reaps its own children, so `isRunning` settles where a bare
         /// path read can still be looking at a zombie.
-        func gone(_ p: Process, _ pid: pid_t, _ path: String) -> Bool {
+        func gone(_ p: SpawnedChild, _ pid: pid_t, _ path: String) -> Bool {
             !p.isRunning || Quit.hasExited(pid: pid, path: path)
         }
         @discardableResult
-        func waitGone(_ p: Process, _ pid: pid_t, _ path: String, _ limit: Double = 5) -> Double {
+        func waitGone(_ p: SpawnedChild, _ pid: pid_t, _ path: String, _ limit: Double = 5) -> Double {
             var waited = 0.0
             while !gone(p, pid, path), waited < limit { Thread.sleep(forTimeInterval: 0.1); waited += 0.1 }
             return waited
@@ -972,7 +975,7 @@ enum SelfTest {
         }
 
         // And the reason Force Quit exists at all.
-        let stubborn = Process()
+        let stubborn = DetachedProcess()
         stubborn.executableURL = URL(fileURLWithPath: "/bin/sh")
         stubborn.arguments = ["-c", "trap '' TERM; while :; do sleep 0.2; done"]
         stubborn.standardOutput = FileHandle.nullDevice
@@ -1000,7 +1003,7 @@ enum SelfTest {
 
             // Detached from our own tree (see the cap test): a child of this
             // process shares our group, and our group is one quit must refuse.
-            let spawn = Process()
+            let spawn = DetachedProcess()
             spawn.executableURL = URL(fileURLWithPath: "/bin/sh")
             spawn.arguments = ["-c", "/usr/bin/yes > /dev/null 2>&1 & echo $!"]
             let pipe = Pipe()
@@ -1293,7 +1296,7 @@ enum SelfTest {
             // this process would land inside the frontmost terminal's CLI session
             // (`isFront` would then wrongly exclude it), so it's reparented to
             // launchd via a shell that exits immediately.
-            let spawn = Process()
+            let spawn = DetachedProcess()
             spawn.executableURL = URL(fileURLWithPath: "/bin/sh")
             // Four `yes` in one group: the alert is decided on *group* CPU, and on a
             // heavily loaded Mac a single `yes` can get well under 25 % of a core
@@ -1822,9 +1825,11 @@ enum SelfTest {
         }
 
         // 2. slow / unslow round-trip on real child process
-        let child = Process()
+        let child = DetachedProcess()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")
         child.arguments = ["30"]
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
         do {
             try child.run()
             let pid = child.processIdentifier
@@ -1894,19 +1899,27 @@ enum SelfTest {
             }
         }
 
-        // 5. cleanup --from-stdin --dry-run & --apply on isolated temp home
+        // 5. cleanup --from-stdin --dry-run & --apply on isolated temp home.
+        // The deletable tree has to be one of `allowedCleanupRelatives`.
+        // `Library/Caches/com.example.testcache` passes the denylist and then
+        // measures as empty, because `openCleanupRoot` refuses every other
+        // relative. Both trees exist only under this temp home.
         let fakeHome = tmpDir.appendingPathComponent("home")
-        let safeCache = fakeHome.appendingPathComponent("Library/Caches/com.example.testcache")
+        let safeCache = fakeHome.appendingPathComponent("Library/Caches/pip")
+        let unlistedCache = fakeHome.appendingPathComponent("Library/Caches/com.example.testcache")
         let protectedClaude = fakeHome.appendingPathComponent(".claude/projects")
         let protectedDocs = fakeHome.appendingPathComponent("Documents")
         let linkPath = fakeHome.appendingPathComponent("Library/Caches/symlink-escape")
         try? fm.createDirectory(at: safeCache, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: unlistedCache, withIntermediateDirectories: true)
         try? fm.createDirectory(at: protectedClaude, withIntermediateDirectories: true)
         try? fm.createDirectory(at: protectedDocs, withIntermediateDirectories: true)
         let cacheFile = safeCache.appendingPathComponent("artifact.bin")
+        let unlistedFile = unlistedCache.appendingPathComponent("keep.bin")
         let claudeFile = protectedClaude.appendingPathComponent("transcript.jsonl")
         let docsFile = protectedDocs.appendingPathComponent("notes.txt")
         try? Data(repeating: 0x41, count: 2048).write(to: cacheFile)
+        try? Data(repeating: 0x42, count: 2048).write(to: unlistedFile)
         try? Data("keep-claude".utf8).write(to: claudeFile)
         try? Data("keep-docs".utf8).write(to: docsFile)
         try? fm.createSymbolicLink(atPath: linkPath.path, withDestinationPath: "/tmp")
@@ -1914,7 +1927,8 @@ enum SelfTest {
         let diskxJSON = """
         {
           "findings": [
-            { "path": "~/Library/Caches/com.example.testcache", "title": "Example Cache", "owner": "test", "detector": "caches", "bytes": 2048, "reclaimable_bytes": 2048 },
+            { "path": "~/Library/Caches/pip", "title": "pip cache", "owner": "test", "detector": "caches", "bytes": 2048, "reclaimable_bytes": 2048 },
+            { "path": "~/Library/Caches/com.example.testcache", "title": "Unlisted Cache", "owner": "test", "detector": "caches", "bytes": 2048, "reclaimable_bytes": 2048 },
             { "path": "~/.claude/projects", "title": "Claude Logs", "owner": "claude", "detector": "agent", "bytes": 11, "reclaimable_bytes": 11 },
             { "path": "~/Documents", "title": "Documents", "owner": "user", "detector": "docs", "bytes": 9, "reclaimable_bytes": 9 },
             { "path": "~/Library/Caches/symlink-escape", "title": "Symlink", "owner": "evil", "detector": "link", "bytes": 0, "reclaimable_bytes": 0 },
@@ -1933,14 +1947,20 @@ enum SelfTest {
         }
         sem.wait()
 
+        let measured = dryPayload?.stdinCandidates.filter { $0.fileCount > 0 } ?? []
+        let unlisted = dryPayload?.stdinCandidates.first { $0.path.hasSuffix("Library/Caches/com.example.testcache") }
         check("cleanup --from-stdin --dry-run succeeds", dryErr == nil && dryPayload != nil)
-        check("cleanup --from-stdin --dry-run accepts only safe cache",
+        check("cleanup --from-stdin --dry-run measures only the allowlisted cache",
               dryPayload?.mode == "dry-run"
-              && dryPayload?.stdinCandidates.count == 1
-              && dryPayload?.stdinCandidates.first?.fileCount == 1
-              && (dryPayload?.totalReclaimableBytes ?? 0) >= 2048)
+              && measured.count == 1
+              && measured.first?.path.hasSuffix("Library/Caches/pip") == true
+              && measured.first?.fileCount == 1
+              && (dryPayload?.totalReclaimableBytes ?? 0) >= 2048
+              && unlisted?.fileCount == 0,
+              "measured=\(measured.count) files=\(measured.first?.fileCount ?? -1) unlisted=\(unlisted?.fileCount ?? -1) bytes=\(dryPayload?.totalReclaimableBytes ?? 0)")
         check("cleanup --from-stdin --dry-run rejects all 4 unsafe paths", dryPayload?.rejected.count == 4)
-        check("cleanup --dry-run leaves cache file intact", fm.fileExists(atPath: cacheFile.path))
+        check("cleanup --dry-run leaves cache file intact",
+              fm.fileExists(atPath: cacheFile.path) && fm.fileExists(atPath: unlistedFile.path))
 
         var applyPayload: AgentCLI.CleanupPayload?
         var applyErr: String?
@@ -1953,7 +1973,8 @@ enum SelfTest {
 
         check("cleanup --from-stdin --apply succeeds", applyErr == nil && applyPayload?.mode == "apply")
         check("cleanup --from-stdin --apply deleted 1 safe file", applyPayload?.execution?.deletedFiles == 1)
-        check("cleanup --apply removed cache file", !fm.fileExists(atPath: cacheFile.path))
+        check("cleanup --apply removed only the allowlisted cache file",
+              !fm.fileExists(atPath: cacheFile.path) && fm.fileExists(atPath: unlistedFile.path))
         check("cleanup --apply preserved .claude & Documents",
               fm.fileExists(atPath: claudeFile.path) && fm.fileExists(atPath: docsFile.path))
 

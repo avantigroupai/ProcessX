@@ -50,20 +50,22 @@ extension SelfTest {
             }
             return false
         }
-        func sleeper(_ seconds: String = "60") -> Process {
-            let p = Process()
+        func sleeper(_ seconds: String = "60") -> DetachedProcess {
+            let p = DetachedProcess()
             p.executableURL = URL(fileURLWithPath: "/bin/sleep")
             p.arguments = [seconds]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
             return p
         }
-        func burner() -> Process {
-            let p = Process()
+        func burner() -> DetachedProcess {
+            let p = DetachedProcess()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/yes")
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
             return p
         }
-        func target(_ p: Process) -> CapTarget {
+        func target(_ p: DetachedProcess) -> CapTarget {
             let pid = p.processIdentifier
             let info = processBSDInfo(of: pid)
             return CapTarget(pid: pid, path: executablePath(of: pid) ?? "",
@@ -510,7 +512,7 @@ extension SelfTest {
                   "\(CapEmergency.snapshot())")
 
             // Exec: same pid, new image — no longer the process that was capped.
-            let execer = Process()
+            let execer = DetachedProcess()
             execer.executableURL = URL(fileURLWithPath: "/bin/sh")
             execer.arguments = ["-c", "/bin/sleep 0.7; exec /bin/sleep 5"]
             try execer.run()
@@ -860,7 +862,7 @@ extension SelfTest {
             let fifo = workDir.appendingPathComponent("audit-idle-fifo").path
             _ = mkfifo(fifo, 0o600)
 
-            let spawn = Process()
+            let spawn = DetachedProcess()
             spawn.executableURL = URL(fileURLWithPath: "/bin/sh")
             spawn.arguments = [
                 "-c",
@@ -1021,5 +1023,7 @@ extension SelfTest {
                   res.findings.isEmpty && res.errorMessage != nil && elapsed < 2.0,
                   "elapsed=\(String(format: "%.2f", elapsed))s err=\(res.errorMessage ?? "nil")")
         }
+
+        runControllingTerminalChecks(workDir: workDir)
     }
 }
